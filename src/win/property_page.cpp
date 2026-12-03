@@ -1,9 +1,28 @@
 #include "win/property_page.hpp"
 #include "../../resources/resource.h"
+#include <algorithm>
+#include <commctrl.h>
 #include <format>
+#include <windowsx.h>
 
 namespace are::win {
 namespace {
+constexpr UINT relayout_viewport = WM_APP + 1;
+
+RECT content_size(HWND dialog) {
+    RECT size{0, 0, SETTINGS_WIDTH, SETTINGS_HEIGHT};
+    MapDialogRect(dialog, &size);
+    return size;
+}
+
+SCROLLINFO scroll_state(HWND window, int axis) {
+    SCROLLINFO state{};
+    state.cbSize = sizeof(state);
+    state.fMask = SIF_ALL;
+    GetScrollInfo(window, axis, &state);
+    return state;
+}
+
 void status_text(HWND window, int id, const std::wstring& text) {
     wchar_t current[1024]{};
     GetDlgItemTextW(window, id, current, int(std::size(current)));
@@ -18,7 +37,17 @@ std::wstring format_text(const AudioFormatStatus& format) {
     return std::format(L"{}-bit PCM", format.valid_bits);
 }
 }
-SettingsPage::~SettingsPage() { if (window_) DestroyWindow(window_); }
+RECT settings_work_area(HWND window) {
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return monitor.rcWork;
+
+    RECT work{};
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    return work;
+}
+
+SettingsPage::~SettingsPage() { if (viewport_) DestroyWindow(viewport_); }
 STDMETHODIMP SettingsPage::QueryInterface(REFIID iid, void** out) {
     if (!out) return E_POINTER; *out = nullptr;
     if (iid != IID_IUnknown && iid != IID_IPropertyPage) return E_NOINTERFACE;
@@ -28,21 +57,50 @@ STDMETHODIMP_(ULONG) SettingsPage::Release() { const auto n = --refs_; if (!n) d
 STDMETHODIMP SettingsPage::SetPageSite(IPropertyPageSite* site) { if (site && site_) return E_UNEXPECTED; site_ = site; return S_OK; }
 STDMETHODIMP SettingsPage::Activate(HWND parent, LPCRECT rect, BOOL) {
     if (!parent || !rect) return E_POINTER;
-    if (window_) return E_UNEXPECTED;
-    window_ = CreateDialogParamW(module_handle, MAKEINTRESOURCEW(IDD_SETTINGS), parent, dialog_proc, reinterpret_cast<LPARAM>(this));
-    if (!window_) return HRESULT_FROM_WIN32(GetLastError());
+    if (viewport_) return E_UNEXPECTED;
+    viewport_ = CreateDialogParamW(module_handle, MAKEINTRESOURCEW(IDD_SETTINGS_VIEWPORT), parent, viewport_proc, reinterpret_cast<LPARAM>(this));
+    if (!viewport_) return HRESULT_FROM_WIN32(GetLastError());
+    // Keep the clipped content out of hosts' measurements of the page's direct children.
+    clipper_ = CreateWindowExW(WS_EX_CONTROLPARENT, L"Static", nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
+        0, 0, 0, 0, viewport_, nullptr, module_handle, nullptr);
+    if (clipper_)
+        window_ = CreateDialogParamW(module_handle, MAKEINTRESOURCEW(IDD_SETTINGS), clipper_, dialog_proc, reinterpret_cast<LPARAM>(this));
+    if (!window_) {
+        const auto error = GetLastError();
+        DestroyWindow(viewport_);
+        return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+    }
+    ShowWindow(window_, SW_SHOW);
     Move(rect); return S_OK;
 }
-STDMETHODIMP SettingsPage::Deactivate() { if (!window_) return E_UNEXPECTED; DestroyWindow(window_); window_ = nullptr; return S_OK; }
+STDMETHODIMP SettingsPage::Deactivate() {
+    if (!viewport_) return E_UNEXPECTED;
+    DestroyWindow(viewport_);
+    return S_OK;
+}
 STDMETHODIMP SettingsPage::GetPageInfo(PROPPAGEINFO* info) {
     if (!info) return E_POINTER;
     *info = {}; info->cb = sizeof(*info);
+    const auto owner = viewport_ ? viewport_ : GetActiveWindow();
+    const auto measure = viewport_ ? viewport_ :
+        CreateDialogParamW(module_handle, MAKEINTRESOURCEW(owner ? IDD_SETTINGS_VIEWPORT : IDD_SETTINGS_FRAME),
+            owner, [](HWND, UINT, WPARAM, LPARAM) -> INT_PTR { return FALSE; }, 0);
+    if (!measure) return E_FAIL;
+    const auto size = content_size(measure);
+    const auto dpi = int(GetDpiForWindow(measure));
+    const auto work = settings_work_area(owner ? owner : measure);
+    if (measure != viewport_) DestroyWindow(measure);
+
+    // Leave room for the host's title, tabs, and buttons. The page scrolls if its host gives it less space.
+    const auto height = std::min(size.bottom, std::max(1L, work.bottom - work.top - MulDiv(120, dpi, 96)));
+    const auto scrollbar = height < size.bottom ? GetSystemMetricsForDpi(SM_CXVSCROLL, dpi) : 0;
+    info->size = {
+        std::min(size.right + scrollbar, std::max(1L, work.right - work.left - MulDiv(48, dpi, 96))),
+        height
+    };
     info->pszTitle = static_cast<LPWSTR>(CoTaskMemAlloc(sizeof(renderer_name)));
     if (!info->pszTitle) return E_OUTOFMEMORY;
     std::memcpy(info->pszTitle, renderer_name, sizeof(renderer_name));
-    // Page dimensions scale with the user's system DPI.
-    const auto dpi = GetDpiForSystem();
-    info->size = {MulDiv(600, int(dpi), 96), MulDiv(710, int(dpi), 96)};
     return S_OK;
 }
 STDMETHODIMP SettingsPage::SetObjects(ULONG count, IUnknown** objects) {
@@ -60,9 +118,132 @@ STDMETHODIMP SettingsPage::SetObjects(ULONG count, IUnknown** objects) {
     if (SUCCEEDED(hr) && window_) initialize();
     return hr;
 }
-STDMETHODIMP SettingsPage::Show(UINT command) { if (!window_) return E_UNEXPECTED; if (command != SW_SHOW && command != SW_SHOWNORMAL && command != SW_HIDE) return E_INVALIDARG; ShowWindow(window_, int(command)); return S_OK; }
-STDMETHODIMP SettingsPage::Move(LPCRECT rect) { if (!window_ || !rect) return E_POINTER; MoveWindow(window_, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, TRUE); return S_OK; }
-STDMETHODIMP SettingsPage::TranslateAccelerator(MSG* message) { if (!message) return E_POINTER; return window_ && IsDialogMessageW(window_, message) ? S_OK : S_FALSE; }
+STDMETHODIMP SettingsPage::Show(UINT command) { if (!viewport_) return E_UNEXPECTED; if (command != SW_SHOW && command != SW_SHOWNORMAL && command != SW_HIDE) return E_INVALIDARG; ShowWindow(viewport_, int(command)); return S_OK; }
+STDMETHODIMP SettingsPage::Move(LPCRECT rect) {
+    if (!viewport_ || !rect) return E_POINTER;
+    MoveWindow(viewport_, rect->left, rect->top, rect->right - rect->left, rect->bottom - rect->top, TRUE);
+    layout();
+    return S_OK;
+}
+STDMETHODIMP SettingsPage::TranslateAccelerator(MSG* message) { if (!message) return E_POINTER; return viewport_ && IsDialogMessageW(viewport_, message) ? S_OK : S_FALSE; }
+
+void SettingsPage::layout() {
+    if (!window_ || laying_out_) return;
+    laying_out_ = true;
+    const auto size = content_size(window_);
+    RECT edge{0, 0, 4, 0};
+    MapDialogRect(window_, &edge);
+    const auto content_width = size.right - edge.right; // Allow clipping a little trailing padding.
+    RECT bounds{};
+    GetWindowRect(viewport_, &bounds);
+    const auto width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    const auto dpi = GetDpiForWindow(viewport_);
+    const auto bar_width = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
+    const auto bar_height = GetSystemMetricsForDpi(SM_CYHSCROLL, dpi);
+    const bool vertical = size.bottom > height || (content_width > width && size.bottom > height - bar_height);
+    const bool horizontal = content_width > width - (vertical ? bar_width : 0);
+    ShowScrollBar(viewport_, SB_VERT, vertical);
+    ShowScrollBar(viewport_, SB_HORZ, horizontal);
+
+    RECT client{};
+    GetClientRect(viewport_, &client);
+    const auto update = [&](int axis, LONG extent, LONG visible) {
+        auto state = scroll_state(viewport_, axis);
+        state.fMask = SIF_RANGE | SIF_PAGE | SIF_POS;
+        state.nMin = 0;
+        state.nMax = std::max(0L, extent - 1);
+        state.nPage = UINT(visible);
+        state.nPos = std::clamp(state.nPos, 0, int(std::max(0L, extent - visible)));
+        return SetScrollInfo(viewport_, axis, &state, TRUE);
+    };
+    const int x = update(SB_HORZ, content_width, client.right);
+    const int y = update(SB_VERT, size.bottom, client.bottom);
+    // Its outer size remains stable when a scrollbar uses part of the client area.
+    MoveWindow(clipper_, 0, 0, width, height, TRUE);
+    MoveWindow(window_, -x, -y, size.right, size.bottom, TRUE);
+    laying_out_ = false;
+}
+
+void SettingsPage::scroll_to(int axis, int position) {
+    SCROLLINFO state{};
+    state.cbSize = sizeof(state);
+    state.fMask = SIF_POS;
+    state.nPos = position;
+    const int offset = SetScrollInfo(viewport_, axis, &state, TRUE);
+    const int x = axis == SB_HORZ ? offset : GetScrollPos(viewport_, SB_HORZ);
+    const int y = axis == SB_VERT ? offset : GetScrollPos(viewport_, SB_VERT);
+    SetWindowPos(window_, nullptr, -x, -y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+bool SettingsPage::scroll(int axis, int command, int wheel) {
+    const auto style = GetWindowLongPtrW(viewport_, GWL_STYLE);
+    if (!(style & (axis == SB_VERT ? WS_VSCROLL : WS_HSCROLL))) return false;
+    const auto state = scroll_state(viewport_, axis);
+    const int line = MulDiv(24, int(GetDpiForWindow(viewport_)), 96);
+    int position = state.nPos;
+    if (wheel) position += MulDiv(line * 3, wheel, WHEEL_DELTA);
+    else switch (command) {
+    case SB_LINEUP: position -= line; break;
+    case SB_LINEDOWN: position += line; break;
+    case SB_PAGEUP: position -= int(state.nPage); break;
+    case SB_PAGEDOWN: position += int(state.nPage); break;
+    case SB_THUMBTRACK:
+    case SB_THUMBPOSITION: position = state.nTrackPos; break;
+    case SB_TOP: position = state.nMin; break;
+    case SB_BOTTOM: position = state.nMax; break;
+    default: return false;
+    }
+    scroll_to(axis, position);
+    return true;
+}
+
+void SettingsPage::reveal(HWND control) {
+    RECT rect{}, client{};
+    GetWindowRect(control, &rect);
+    MapWindowPoints(nullptr, viewport_, reinterpret_cast<POINT*>(&rect), 2);
+    GetClientRect(viewport_, &client);
+    const auto reveal_axis = [&](int axis, LONG start, LONG end, LONG extent) {
+        if (start < 0 || end > extent) {
+            const auto delta = start < 0 || end - start > extent ? start : end - extent;
+            scroll_to(axis, GetScrollPos(viewport_, axis) + delta);
+        }
+    };
+    reveal_axis(SB_HORZ, rect.left, rect.right, client.right);
+    reveal_axis(SB_VERT, rect.top, rect.bottom, client.bottom);
+}
+
+LRESULT CALLBACK SettingsPage::focus_proc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data) {
+    auto* page = reinterpret_cast<SettingsPage*>(data);
+    if (message == WM_SETFOCUS) page->reveal(window);
+    if (message == WM_MOUSEWHEEL && !SendMessageW(window, CB_GETDROPPEDSTATE, 0, 0) &&
+        page->scroll(SB_VERT, 0, -GET_WHEEL_DELTA_WPARAM(wp))) return 0;
+    if (message == WM_NCDESTROY) RemoveWindowSubclass(window, focus_proc, id);
+    return DefSubclassProc(window, message, wp, lp);
+}
+
+INT_PTR CALLBACK SettingsPage::viewport_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
+    if (message == WM_INITDIALOG) {
+        SetWindowLongPtrW(window, GWLP_USERDATA, lp);
+        return TRUE;
+    }
+    auto* page = reinterpret_cast<SettingsPage*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (!page) return FALSE;
+    switch (message) {
+    case WM_SIZE:
+    case relayout_viewport: page->layout(); break;
+    case WM_DPICHANGED_AFTERPARENT: PostMessageW(window, relayout_viewport, 0, 0); break;
+    case WM_VSCROLL: return page->scroll(SB_VERT, LOWORD(wp));
+    case WM_HSCROLL: return page->scroll(SB_HORZ, LOWORD(wp));
+    case WM_MOUSEWHEEL: return page->scroll(SB_VERT, 0, -GET_WHEEL_DELTA_WPARAM(wp));
+    case WM_MOUSEHWHEEL: return page->scroll(SB_HORZ, 0, GET_WHEEL_DELTA_WPARAM(wp));
+    case WM_NCDESTROY:
+        page->viewport_ = nullptr;
+        page->clipper_ = nullptr;
+        page->window_ = nullptr;
+        break;
+    }
+    return FALSE;
+}
 void SettingsPage::initialize() {
     loading_ = true;
     devices_ = enumerate_devices();
@@ -258,8 +439,12 @@ INT_PTR CALLBACK SettingsPage::dialog_proc(HWND window, UINT message, WPARAM wp,
     auto* page = reinterpret_cast<SettingsPage*>(GetWindowLongPtrW(window, GWLP_USERDATA));
     if (message == WM_INITDIALOG) {
         page = reinterpret_cast<SettingsPage*>(lp); page->window_ = window; SetWindowLongPtrW(window, GWLP_USERDATA, lp);
-        page->theme_=std::make_unique<DialogTheme>(dialog_is_dark(GetParent(window)));
+        page->theme_=std::make_unique<DialogTheme>(dialog_is_dark(GetParent(page->viewport_)));
         page->theme_->initialize(window);
+        for (auto child = GetWindow(window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            if (GetWindowLongPtrW(child, GWL_STYLE) & WS_TABSTOP)
+                SetWindowSubclass(child, focus_proc, 0, reinterpret_cast<DWORD_PTR>(page));
+        }
         try { page->initialize(); SetTimer(window, 1, 500, nullptr); } catch (...) { SetDlgItemTextW(window, IDC_STATUS, L"Could not enumerate ASIO devices."); }
         return TRUE;
     }

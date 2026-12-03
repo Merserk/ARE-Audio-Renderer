@@ -72,7 +72,14 @@ std::wstring dialog_text(HWND window, int id) {
     wchar_t text[1024]{}; GetDlgItemTextW(window,id,text,int(std::size(text))); return text;
 }
 HWND page_window(HWND parent) {
-    const auto page = GetWindow(parent,GW_CHILD); require(page != nullptr,"property page window missing"); return page;
+    HWND content{};
+    EnumChildWindows(parent, [](HWND child, LPARAM data) -> BOOL {
+        if (!GetDlgItem(child, IDC_DEVICE)) return TRUE;
+        *reinterpret_cast<HWND*>(data) = child;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&content));
+    require(content != nullptr, "property page content missing");
+    return content;
 }
 std::filesystem::path make_wave(std::uint32_t rate=48000, std::uint32_t seconds=1) {
     auto file = std::filesystem::temp_directory_path() / (L"are-filter-test-" + std::to_wstring(GetCurrentProcessId()) + L".wav");
@@ -168,6 +175,31 @@ int wmain(int argc, wchar_t** argv) {
             MapWindowPoints(nullptr,settings_window,reinterpret_cast<POINT*>(&footer),2);
             GetClientRect(settings_window,&client);
             require(footer.right<=client.right && footer.bottom<=client.bottom,"status footer clipped at advertised page size");
+            const auto viewport = GetWindow(parent, GW_CHILD);
+            const RECT full_rect = client;
+            const RECT short_rect{0, 0, full_rect.right, full_rect.bottom / 2};
+            success(page->Move(&short_rect), "moving settings into a small viewport failed");
+            require((GetWindowLongPtrW(viewport, GWL_STYLE) & WS_VSCROLL) != 0, "short settings page has no scrollbar");
+            SendMessageW(viewport, WM_MOUSEWHEEL, MAKEWPARAM(0, WORD(-WHEEL_DELTA)), 0);
+            require(GetScrollPos(viewport, SB_VERT) > 0, "mouse wheel did not scroll settings");
+            SendMessageW(viewport, WM_VSCROLL, SB_BOTTOM, 0);
+            GetWindowRect(GetDlgItem(settings_window, IDC_STATUS), &footer);
+            MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&footer), 2);
+            GetClientRect(viewport, &client);
+            require(footer.top >= 0 && footer.bottom <= client.bottom, "status footer cannot be scrolled into view");
+            const auto selector = GetDlgItem(settings_window, IDC_DEVICE);
+            SendMessageW(selector, WM_SETFOCUS, 0, 0);
+            RECT selector_bounds{};
+            GetWindowRect(selector, &selector_bounds);
+            MapWindowPoints(nullptr, viewport, reinterpret_cast<POINT*>(&selector_bounds), 2);
+            require(selector_bounds.top >= 0 && selector_bounds.bottom <= client.bottom, "focusing the ASIO selector did not reveal it");
+            const RECT narrow_rect{0, 0, full_rect.right / 2, full_rect.bottom};
+            success(page->Move(&narrow_rect), "moving settings into a narrow viewport failed");
+            require((GetWindowLongPtrW(viewport, GWL_STYLE) & WS_HSCROLL) != 0, "narrow settings page has no horizontal scrollbar");
+            SendMessageW(viewport, WM_HSCROLL, SB_RIGHT, 0);
+            require(GetScrollPos(viewport, SB_HORZ) > 0, "horizontal scrollbar did not scroll settings");
+            success(page->Move(&full_rect), "restoring the full settings viewport failed");
+            require(!(GetWindowLongPtrW(viewport, GWL_STYLE) & (WS_VSCROLL | WS_HSCROLL)), "scrollbar remained after restoring the full page");
             success(page->Deactivate(), "settings dialog deactivation failed");
             auto wav = make_wave();
             {

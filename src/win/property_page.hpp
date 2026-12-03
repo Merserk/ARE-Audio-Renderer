@@ -4,6 +4,8 @@
 #include "win/dialog_theme.hpp"
 
 namespace are::win {
+RECT settings_work_area(HWND window);
+
 class SettingsPage final : public IPropertyPage {
 public:
     STDMETHODIMP QueryInterface(REFIID iid, void** out) override;
@@ -22,7 +24,13 @@ public:
     STDMETHODIMP TranslateAccelerator(MSG* message) override;
 private:
     ~SettingsPage();
+    static INT_PTR CALLBACK viewport_proc(HWND window, UINT message, WPARAM wp, LPARAM lp);
     static INT_PTR CALLBACK dialog_proc(HWND window, UINT message, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK focus_proc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT_PTR id, DWORD_PTR data);
+    void layout();
+    bool scroll(int axis, int command, int wheel = 0);
+    void scroll_to(int axis, int position);
+    void reveal(HWND control);
     void initialize();
     void refresh_status();
     void dirty();
@@ -39,7 +47,10 @@ private:
     ComPtr<IMediaSeeking> seeking_;
     std::wstring apply_message_;
     std::vector<Device> devices_;
+    HWND viewport_{};
+    HWND clipper_{};
     HWND window_{};
+    bool laying_out_{};
     bool dirty_{};
     bool loading_{};
     std::unique_ptr<DialogTheme> theme_;
