@@ -6,7 +6,7 @@
 
 namespace {
 using namespace are::win;
-struct Target { HWND root; DWORD thread, process; HHOOK before{}, after{}; };
+struct Target { HWND root; DWORD thread, process; HHOOK before{}, after{}; HANDLE process_handle{}; };
 constexpr UINT rescan_message = WM_APP + 1;
 DWORD watcher_thread{};
 bool rescan_pending{};
@@ -32,7 +32,7 @@ bool matching_player(DWORD id) {
 #endif
 }
 BOOL CALLBACK find_player(HWND window, LPARAM data) {
-    if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER)) return TRUE;
+    if (!mpc::player_window(window)) return TRUE;
     DWORD id{}; const auto thread = GetWindowThreadProcessId(window, &id);
     if (!matching_player(id)) return TRUE;
     auto& targets = *reinterpret_cast<std::vector<Target>*>(data);
@@ -44,13 +44,16 @@ void detach(Target& target, UINT message) {
     DWORD_PTR result{};
     DWORD process{};
     if (GetWindowThreadProcessId(target.root, &process) == target.thread && process == target.process)
-        SendMessageTimeoutW(target.root, message, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result);
+        SendMessageTimeoutW(target.root, message, mpc::discover_stop, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result);
     if (target.after) UnhookWindowsHookEx(target.after);
     if (target.before) UnhookWindowsHookEx(target.before);
+    if (target.process_handle) { CloseHandle(target.process_handle); target.process_handle = nullptr; }
+    target.before = nullptr;
+    target.after = nullptr;
 }
 void attach(const Target& target, UINT message) {
     DWORD_PTR result{};
-    SendMessageTimeoutW(target.root, message, 1, 0,
+    SendMessageTimeoutW(target.root, message, mpc::discover_external, 0,
         SMTO_ABORTIFHUNG | SMTO_BLOCK, 200, &result);
 }
 }
@@ -64,6 +67,10 @@ int watch_mpc_settings() {
     if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     Handle stop(CreateEventW(nullptr, TRUE, FALSE, mpc::stop_name));
     if (!stop) return 1;
+    // Never stay resident when no matching MPC-HC player is running.
+    std::vector<Target> initial_players;
+    EnumWindows(find_player, reinterpret_cast<LPARAM>(&initial_players));
+    if (initial_players.empty()) return 0;
     wchar_t executable[32768]{};
     if (!GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)))) return 1;
     const auto dll = std::filesystem::path(executable).parent_path() / L"ARE-Audio-Renderer.dll";
@@ -80,13 +87,21 @@ int watch_mpc_settings() {
     std::vector<Target> attached;
     // A Windows hook installer must service its message queue, including when
     // Windows delivers hook work back to the installing thread.
-    const HANDLE events[]{stop.get()};
-    auto next_scan = GetTickCount64();
+    auto next_scan = ULONGLONG{0};
     for (;;) {
         const auto now = GetTickCount64();
-        const auto wait = MsgWaitForMultipleObjectsEx(1, events,
+        std::vector<HANDLE> handles;
+        handles.reserve(1 + attached.size());
+        handles.push_back(stop.get());
+        for (const auto& target : attached) {
+            if (target.process_handle && handles.size() < MAXIMUM_WAIT_OBJECTS - 1 &&
+                std::find(handles.begin(), handles.end(), target.process_handle) == handles.end())
+                handles.push_back(target.process_handle);
+        }
+        const auto wait = MsgWaitForMultipleObjectsEx(DWORD(handles.size()), handles.data(),
             DWORD(next_scan > now ? next_scan - now : 0), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+        if (wait > WAIT_OBJECT_0 && wait < WAIT_OBJECT_0 + handles.size()) next_scan = 0;
         MSG pending{};
         while (PeekMessageW(&pending, nullptr, 0, 0, PM_REMOVE)) {
             if (pending.message == rescan_message) { rescan_pending = false; next_scan = 0; continue; }
@@ -112,10 +127,13 @@ int watch_mpc_settings() {
             target.before = SetWindowsHookExW(WH_CALLWNDPROC, callback, module, target.thread);
             target.after = SetWindowsHookExW(WH_CALLWNDPROCRET, returned, module, target.thread);
             if (target.before && target.after) {
+                target.process_handle = OpenProcess(SYNCHRONIZE, FALSE, target.process);
                 attached.push_back(target);
                 attach(target, message);
             } else detach(target, message);
         }
+        // Exit immediately once all matching MPC-HC players have closed.
+        if (attached.empty()) break;
         // Recover if the player's thread was temporarily hung during setup.
         for (const auto& target : attached) if (!GetPropW(target.root, mpc::watching_property))
             attach(target, message);

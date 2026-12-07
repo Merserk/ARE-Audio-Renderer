@@ -8,10 +8,8 @@ if (!(Test-Path -LiteralPath $tool) -or !(Test-Path -LiteralPath $dll)) { throw 
 $architecture = Get-AreArchitecture $dll
 Remove-AreIntegrationTask $architecture
 Stop-AreIntegration $architecture
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-if (Test-Path -LiteralPath $runKey) {
-    Remove-ItemProperty -LiteralPath $runKey -Name "ARE Audio Renderer MPC-HC $architecture" -ErrorAction SilentlyContinue
-}
+Remove-AreIntegrationStartup $architecture
+Remove-AreMpcIntegrationPreference $architecture
 & $tool --uninstall $dll
 if ($LASTEXITCODE -ne 0) { throw 'Unregistration failed.' }
 $otherView = if ($architecture -eq 'x64') { [Microsoft.Win32.RegistryView]::Registry32 } else { [Microsoft.Win32.RegistryView]::Registry64 }
@@ -22,4 +20,4 @@ try {
     if ($other) { try { $otherInstalled = [bool]$other.GetValue('') } finally { $other.Dispose() } }
 } finally { $base.Dispose() }
 if (!$otherInstalled) { Restore-AreMpcCompatibility }
-Write-Host 'Renderer unregistered and integration startup removed. Open players/settings may retain the old DLL until they close. Reinstalling is safe; saved device preferences are retained.'
+Write-Host 'Renderer unregistered and MPC-HC integration cleaned up. Open players/settings may retain the old DLL until they close. Reinstalling is safe; saved device preferences are retained.'

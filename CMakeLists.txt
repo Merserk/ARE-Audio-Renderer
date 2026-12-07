@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ASIORenderEngine VERSION 0.3.5 LANGUAGES C CXX)
+project(ASIORenderEngine VERSION 0.3.6 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

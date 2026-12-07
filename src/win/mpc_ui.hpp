@@ -9,6 +9,11 @@ inline constexpr wchar_t binding_property[] = L"ARE.AudioRenderer.MPC.Settings.B
 inline constexpr wchar_t binding_owner_property[] = L"ARE.AudioRenderer.MPC.Settings.BindingOwner.v1";
 inline constexpr wchar_t discover_message[] = L"ARE.AudioRenderer.MPC.Settings.Discover.v1";
 inline constexpr wchar_t watching_property[] = L"ARE.AudioRenderer.MPC.Settings.Watching.v1";
+inline constexpr wchar_t inproc_watching_property[] = L"ARE.AudioRenderer.MPC.Settings.InProcWatching.v1";
+inline constexpr WPARAM discover_stop = 0;
+inline constexpr WPARAM discover_external = 1;
+inline constexpr WPARAM discover_inproc = 2;
+inline constexpr WPARAM discover_inproc_stop = 3;
 #ifdef _WIN64
 inline constexpr wchar_t mutex_name[] = L"Local\\ARE.AudioRenderer.MPC.Integration.x64";
 inline constexpr wchar_t stop_name[] = L"Local\\ARE.AudioRenderer.MPC.Integration.Stop.x64";
@@ -19,6 +24,14 @@ inline constexpr wchar_t stop_name[] = L"Local\\ARE.AudioRenderer.MPC.Integratio
 inline bool class_is(HWND window, const wchar_t* name) noexcept {
     wchar_t value[64]{};
     return GetClassNameW(window, value, 64) && !_wcsicmp(value, name);
+}
+inline bool player_window(HWND window) noexcept {
+    if (GetWindow(window, GW_OWNER)) return false;
+    if (class_is(window, L"MediaPlayerClassicW")) return true;
+    if (!IsWindowVisible(window)) return false;
+    const auto ex_style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return false;
+    return (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) != 0;
 }
 inline bool selected(HWND combo) noexcept {
     wchar_t value[128]{}; DWORD_PTR result{};
@@ -32,7 +45,7 @@ inline HWND settings_button(HWND combo) noexcept {
     RECT input{}; if (!GetWindowRect(combo, &input)) return nullptr;
     HWND found{};
     for (auto child = GetWindow(GetParent(combo), GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
-        if (!class_is(child, L"Button") || !IsWindowVisible(child)) continue;
+        if (!class_is(child, L"Button") || !(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) continue;
         if ((GetWindowLongPtrW(child, GWL_STYLE) & BS_TYPEMASK) == BS_GROUPBOX) continue;
         RECT button{}; if (!GetWindowRect(child, &button)) continue;
         const auto height = input.bottom - input.top;

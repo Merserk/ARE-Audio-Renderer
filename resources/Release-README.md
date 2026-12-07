@@ -1,4 +1,4 @@
-# ARE Audio Renderer 0.3.5
+# ARE Audio Renderer 0.3.6
 
 1. Extract the ZIP matching your player: x64 for mpc-hc64.exe, x86 for mpc-hc.exe.
 2. Close MPC-HC and run Install.cmd. Select your ASIO device in the settings.
@@ -14,7 +14,7 @@ Audio Switcher normalization, boost and time shift are unavailable with it disab
 For a portable player, run Install.ps1 -MpcHcPath 'C:\Portable\MPC-HC\mpc-hc64.exe'.
 To preserve player settings, use -NoMpcConfiguration and manually select ARE
 and disable Internal Filters > Audio Switcher > Enable built-in audio switcher
-filter. -NoMpcIntegration omits only the settings-button helper.
+filter. -NoMpcIntegration disables only the in-process Output gear integration.
 
 ARE properties follow the player's actual dark/light dialog colours. Standalone
 settings use MPC-HC's saved MPCTheme preference. During playback the gear opens
@@ -22,16 +22,19 @@ the active renderer; standalone settings configure the next opened instance.
 Apply in the active page restarts audio while preserving position and paused state.
 On smaller work areas, scroll inside the settings page to reach all controls.
 
-Version 0.3.2 fixes the Options crash caused by the integration hook's large
-stack frame. The gear uses native button clicks and avoids recursive enable
-updates during the player's idle processing.
+Version 0.3.6 moves MPC-HC Output settings-gear integration inside
+ARE-Audio-Renderer.dll. No background ARE Audio Renderer Settings process runs
+when MPC-HC is closed, and no Windows startup entry or scheduled recovery task
+is registered. Upgrading removes any startup entry or scheduled task left by
+earlier versions. The gear activates automatically inside MPC-HC once ARE is
+loaded and exits cleanly with the player.
 
 Install.cmd and Uninstall.bat work with Windows PowerShell. Identical loaded
 files are reused; changed binaries are staged elsewhere, avoiding DLL overwrite
 errors. Close old players and settings windows to load an update.
 
-Uninstall.bat unregisters ARE and removes its helper startup entry. When the
-last architecture is removed, it restores backed-up player settings without
+Uninstall.bat unregisters ARE and cleans up MPC-HC integration. When the last
+architecture is removed, it restores backed-up player settings without
 overwriting a later renderer choice. ASIO device preferences are retained.
 
 Disable compressed bitstream output in your decoder; ARE receives decoded PCM.

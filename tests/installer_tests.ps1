@@ -7,9 +7,12 @@ $version = (Get-Item -LiteralPath (Join-Path $package 'ARE-Audio-Renderer.dll'))
 $originalLocalAppData = $env:LOCALAPPDATA
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $runName = "ARE Audio Renderer MPC-HC $architecture"
+$settingsKey = "HKCU:\Software\ASIO Render Engine\$architecture"
 $previousStartup = $null
 $previousTask = $null
 $previousHelpers = @()
+$previousMpcIntegration = $null
+$hadPreviousMpcIntegration = $false
 $scheduler = New-Object -ComObject Schedule.Service
 $scheduler.Connect()
 $taskFolder = $scheduler.GetFolder('\')
@@ -17,6 +20,22 @@ $taskName = Get-AreIntegrationTaskName $architecture
 function Integration-Task {
     try { return $taskFolder.GetTask($taskName) }
     catch { if ($_.Exception.HResult -ne -2147024894) { throw }; return $null }
+}
+function Register-LegacyTask([string]$HelperPath) {
+    $task = $scheduler.NewTask(0)
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $task.Principal.UserId = $sid
+    $task.Principal.LogonType = 3
+    $task.Principal.RunLevel = 0
+    $task.Settings.ExecutionTimeLimit = 'PT0S'
+    $retry = $task.Triggers.Create(1)
+    $retry.StartBoundary = (Get-Date).AddMinutes(10).ToString('yyyy-MM-ddTHH:mm:ss')
+    $retry.Repetition.Interval = 'PT1M'
+    $action = $task.Actions.Create(0)
+    $action.Path = $HelperPath
+    $action.Arguments = '--mpc-integration'
+    $action.WorkingDirectory = Split-Path -Parent $HelperPath
+    $taskFolder.RegisterTaskDefinition($taskName, $task, 6, $sid, $null, 3) | Out-Null
 }
 $view = if ($architecture -eq 'x64') { [Microsoft.Win32.RegistryView]::Registry64 } else { [Microsoft.Win32.RegistryView]::Registry32 }
 function Registered-Dll {
@@ -26,6 +45,12 @@ function Registered-Dll {
         if (!$key) { return '' }
         try { return [string]$key.GetValue('') } finally { $key.Dispose() }
     } finally { $base.Dispose() }
+}
+function MpcIntegration-Value {
+    if (!(Test-Path -LiteralPath $settingsKey)) { return $null }
+    $item = Get-ItemProperty -LiteralPath $settingsKey -Name 'MpcIntegration' -ErrorAction SilentlyContinue
+    if ($null -eq $item) { return $null }
+    return $item.MpcIntegration
 }
 function Require([bool]$Value, [string]$Reason) { if (!$Value) { throw $Reason } }
 function Run-Wrapper([string]$File, [string]$Arguments = '') {
@@ -58,6 +83,8 @@ try {
     Require $locked 'Another renderer validation is still running.'
     $previousDll = Registered-Dll
     $previousStartup = (Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName
+    $previousMpcIntegration = MpcIntegration-Value
+    $hadPreviousMpcIntegration = $null -ne $previousMpcIntegration
     $task = Integration-Task
     if ($task) { $previousTask = $task.Xml }
     if ($previousDll) {
@@ -75,6 +102,8 @@ try {
     $install = Join-Path $package 'Install.cmd'
     Run-Wrapper $install '-NoSettings -NoMpcIntegration'
     Require (!(Integration-Task)) '-NoMpcIntegration left a recovery task.'
+    Require (!((Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName)) '-NoMpcIntegration left a startup entry.'
+    Require ((MpcIntegration-Value) -eq 0) '-NoMpcIntegration did not disable in-process integration.'
     $originalTarget = Registered-Dll
     Require ((Split-Path -Parent $originalTarget) -eq (Join-Path $env:LOCALAPPDATA "ARE Audio Renderer\$architecture\$version")) 'Clean install used an unexpected path.'
     $originalHash = Get-AreFileHash $originalTarget
@@ -83,6 +112,7 @@ try {
     Require ((Registered-Dll) -eq $originalTarget) 'Identical reinstall did not reuse its loaded DLL.'
     Run-Wrapper (Join-Path $package 'Uninstall.bat')
     Require (!(Registered-Dll)) 'Uninstall left COM registration.'
+    Require ($null -eq (MpcIntegration-Value)) 'Uninstall left MpcIntegration preference.'
     Run-Wrapper $install '-NoSettings -NoMpcIntegration'
     Require ((Registered-Dll) -eq $originalTarget) 'Uninstall/reinstall failed while the old DLL was locked.'
     Write-Output "${architecture}: identical DLL lock and uninstall/reinstall passed."
@@ -104,58 +134,40 @@ try {
     Require ((Registered-Dll) -eq $variantTarget) 'Repeated changed-payload install did not reuse identical files.'
     Write-Output "${architecture}: changed same-version binary with the old DLL locked passed."
 
-    # Exercise Windows PowerShell 5.1 through the actual CMD wrapper, including
-    # its Start-Process trailing-space command line and process shutdown wait.
+    # Simulate an upgrade from 0.3.3-0.3.5: legacy Run startup entry and
+    # scheduled task must both be removed, no background settings process may
+    # run after install, and in-process integration must be enabled.
+    $legacyHelper = Join-Path (Split-Path -Parent $originalTarget) 'ARE-Audio-Renderer-Settings.exe'
+    if (!(Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $runKey -Name $runName -Value ('"' + $legacyHelper + '" --mpc-integration') -PropertyType String -Force | Out-Null
+    Register-LegacyTask $legacyHelper
+    Require ([bool](Integration-Task)) 'Failed to stage legacy scheduled task.'
+
     Run-Wrapper $install '-NoSettings'
     $helperRoot = (Split-Path -Parent (Registered-Dll)) + '\'
     $helpers = @(Get-CimInstance Win32_Process -Filter "Name = 'ARE-Audio-Renderer-Settings.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($helperRoot, [StringComparison]::OrdinalIgnoreCase) })
-    Require ($helpers.Count -eq 1) 'CMD installation did not launch one helper.'
-    $oldHelperId = [int]$helpers[0].ProcessId
-    $helper = [Diagnostics.Process]::GetProcessById($oldHelperId)
-    try { Require ($helper.MainWindowHandle -eq [IntPtr]::Zero) 'The helper argument opened a settings dialog.' }
-    finally { $helper.Dispose() }
-    $integrationMutex = [Threading.Mutex]::OpenExisting("Local\ARE.AudioRenderer.MPC.Integration.$architecture")
-    $integrationMutex.Dispose()
-    $task = Integration-Task
-    Require ([bool]$task) 'Install did not register automatic helper recovery.'
-    [xml]$definition = $task.Xml
-    Require ($definition.Task.Principals.Principal.LogonType -eq 'InteractiveToken') 'Recovery must run as the signed-in user.'
-    Require ($definition.Task.Settings.ExecutionTimeLimit -eq 'PT0S') 'The helper would be stopped by the default scheduler time limit.'
-    Require ($definition.Task.Actions.Exec.Command -eq (Join-Path $helperRoot 'ARE-Audio-Renderer-Settings.exe')) 'Recovery task points at an old payload.'
-    # Reproduce the original failure: the Run value exists but its helper is
-    # gone. The real timer trigger must recover without reinstall or sign-in.
-    # Remove the Run entry too: recovery must not depend on Explorer approving
-    # or launching it (the reported machine had the x64 entry disabled).
-    Remove-ItemProperty -LiteralPath $runKey -Name $runName
-    Stop-AreIntegration $architecture
-    Require (!(Get-Process -Id $oldHelperId -ErrorAction SilentlyContinue)) 'Could not stop the helper for recovery validation.'
-    $deadline = (Get-Date).AddSeconds(95)
-    $recovered = @()
-    do {
-        Start-Sleep -Milliseconds 500
-        $recovered = @(Get-CimInstance Win32_Process -Filter "Name = 'ARE-Audio-Renderer-Settings.exe'" | Where-Object {
-            $_.ExecutablePath -eq (Join-Path $helperRoot 'ARE-Audio-Renderer-Settings.exe') -and $_.CommandLine -match '--mpc-integration'
-        })
-    } while (!$recovered.Count -and (Get-Date) -lt $deadline)
-    Require ($recovered.Count -eq 1) 'The scheduled timer did not recover the missing helper.'
-    $oldHelperId = [int]$recovered[0].ProcessId
-    Write-Output "${architecture}: missing helper recovered automatically without reinstall or sign-in."
-    Run-Wrapper $install '-NoSettings'
-    Require (!(Get-Process -Id $oldHelperId -ErrorAction SilentlyContinue)) 'Reinstall returned before the old helper process exited.'
+    Require ($helpers.Count -eq 0) 'Install left a background ARE-Audio-Renderer-Settings.exe process running.'
+    Require (!(Integration-Task)) 'Upgrade install did not remove legacy recovery task.'
+    Require (!((Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName)) 'Upgrade install did not remove legacy startup entry.'
+    Require ((MpcIntegration-Value) -eq 1) 'Default install did not enable in-process MPC-HC integration.'
+    Write-Output "${architecture}: upgrade cleanup removed legacy startup/task and launched zero background helpers."
+
     Run-Wrapper (Join-Path (Split-Path -Parent (Registered-Dll)) 'Uninstall.bat')
     Require (!(Registered-Dll)) 'Installed-folder uninstall left COM registration.'
     Require (!((Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName)) 'Uninstall left a startup entry.'
-    Require (!(Integration-Task)) 'Uninstall left the recovery task.'
+    Require (!(Integration-Task)) 'Uninstall left a recovery task.'
+    Require ($null -eq (MpcIntegration-Value)) 'Uninstall left MpcIntegration preference.'
     $helpers = @(Get-CimInstance Win32_Process -Filter "Name = 'ARE-Audio-Renderer-Settings.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($helperRoot, [StringComparison]::OrdinalIgnoreCase) })
-    Require ($helpers.Count -eq 0) 'Uninstall left the hidden helper running.'
+    Require ($helpers.Count -eq 0) 'Uninstall left a settings process running.'
     Run-Wrapper $install '-NoSettings -NoMpcIntegration'
     Require (Test-AreSameFile (Join-Path $package 'ARE-Audio-Renderer.dll') (Registered-Dll)) 'Final reinstall failed.'
-    Write-Output "${architecture}: CMD flag forwarding, hidden helper startup, real process exit and installed-folder uninstall passed."
+    Write-Output "${architecture}: CMD flag forwarding, legacy cleanup, zero background process and installed-folder uninstall passed."
 } finally {
     foreach ($stream in $streams) { $stream.Dispose() }
     if ($env:LOCALAPPDATA -ne $originalLocalAppData) {
         Remove-AreIntegrationTask $architecture
         Stop-AreIntegration $architecture
+        Remove-AreIntegrationStartup $architecture
         & (Join-Path $package 'ARE-Audio-Renderer-Control.exe') --uninstall (Join-Path $package 'ARE-Audio-Renderer.dll') | Out-Null
     }
     $env:LOCALAPPDATA = $originalLocalAppData
@@ -170,6 +182,8 @@ try {
         }
         if ($previousStartup) { New-ItemProperty -LiteralPath $runKey -Name $runName -Value $previousStartup -PropertyType String -Force | Out-Null }
         else { Remove-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue }
+        if ($hadPreviousMpcIntegration) { Set-AreMpcIntegrationPreference $architecture ([bool]$previousMpcIntegration) }
+        else { Remove-AreMpcIntegrationPreference $architecture }
         foreach ($item in $previousHelpers) {
             Start-Process -FilePath $item.ExecutablePath -ArgumentList '--mpc-integration' -WindowStyle Hidden | Out-Null
         }

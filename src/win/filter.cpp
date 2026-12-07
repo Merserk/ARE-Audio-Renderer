@@ -81,6 +81,7 @@ Renderer::Renderer() : settings_(load_settings()), processing_(load_processing_o
     own_clock_.Attach(new ReferenceClock(timeline_));
     engine_.set_smoothing(load_playback_options().smooth_transitions != FALSE);
     monitor_thread_ = std::thread([this] { monitor(); });
+    ensure_mpc_integration();
 }
 Renderer::~Renderer() {
     engine_.abort(); SetEvent(monitor_stop_.get());

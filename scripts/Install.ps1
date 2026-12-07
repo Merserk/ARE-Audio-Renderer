@@ -52,18 +52,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Renderer registration failed.' }
 & $installedTool --verify-installed
 if ($LASTEXITCODE -ne 0) { throw 'Renderer verification failed.' }
 if (!$NoMpcConfiguration) { Set-AreMpcCompatibility $MpcHcPath }
-$runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$runName = "ARE Audio Renderer MPC-HC $architecture"
-if ($NoMpcIntegration) {
-    if (Test-Path -LiteralPath $runKey) { Remove-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue }
-} else {
-    if (!(Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
-    $installedHelper = Join-Path $target 'ARE-Audio-Renderer-Settings.exe'
-    Register-AreIntegrationTask $architecture $installedHelper
-    New-ItemProperty -LiteralPath $runKey -Name $runName -Value ('"' + $installedHelper + '" --mpc-integration') -PropertyType String -Force | Out-Null
-    $watcher = Start-Process -FilePath $installedHelper -WorkingDirectory $target -ArgumentList '--mpc-integration' -WindowStyle Hidden -PassThru
-    Start-Sleep -Milliseconds 250
-    if ($watcher.HasExited) { throw 'MPC-HC settings integration could not start.' }
-}
+Remove-AreIntegrationStartup $architecture
+Set-AreMpcIntegrationPreference $architecture (!$NoMpcIntegration)
 Write-Host "Installed $architecture renderer at $target. Restart MPC-HC to load this version."
 if (!$NoSettings) { Start-Process -FilePath (Join-Path $target 'ARE-Audio-Renderer-Settings.exe') -WorkingDirectory $target -Wait }
