@@ -20,4 +20,4 @@ try {
     if ($other) { try { $otherInstalled = [bool]$other.GetValue('') } finally { $other.Dispose() } }
 } finally { $base.Dispose() }
 if (!$otherInstalled) { Restore-AreMpcCompatibility }
-Write-Host 'Renderer unregistered and MPC-HC integration cleaned up. Open players/settings may retain the old DLL until they close. Reinstalling is safe; saved device preferences are retained.'
+Write-Host 'Renderer unregistered. Open players/settings may retain the old DLL until they close. Reinstalling is safe; saved device preferences are retained.'

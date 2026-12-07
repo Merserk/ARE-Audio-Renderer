@@ -103,7 +103,7 @@ try {
     Run-Wrapper $install '-NoSettings -NoMpcIntegration'
     Require (!(Integration-Task)) '-NoMpcIntegration left a recovery task.'
     Require (!((Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName)) '-NoMpcIntegration left a startup entry.'
-    Require ((MpcIntegration-Value) -eq 0) '-NoMpcIntegration did not disable in-process integration.'
+    Require ($null -eq (MpcIntegration-Value)) '-NoMpcIntegration left a legacy MpcIntegration value.'
     $originalTarget = Registered-Dll
     Require ((Split-Path -Parent $originalTarget) -eq (Join-Path $env:LOCALAPPDATA "ARE Audio Renderer\$architecture\$version")) 'Clean install used an unexpected path.'
     $originalHash = Get-AreFileHash $originalTarget
@@ -134,12 +134,14 @@ try {
     Require ((Registered-Dll) -eq $variantTarget) 'Repeated changed-payload install did not reuse identical files.'
     Write-Output "${architecture}: changed same-version binary with the old DLL locked passed."
 
-    # Simulate an upgrade from 0.3.3-0.3.5: legacy Run startup entry and
-    # scheduled task must both be removed, no background settings process may
-    # run after install, and in-process integration must be enabled.
+    # Simulate an upgrade from 0.3.3-0.3.6: legacy Run startup entry, scheduled
+    # task, and MpcIntegration registry value must all be removed, and no
+    # background settings process may run after install.
     $legacyHelper = Join-Path (Split-Path -Parent $originalTarget) 'ARE-Audio-Renderer-Settings.exe'
     if (!(Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey -Force | Out-Null }
     New-ItemProperty -LiteralPath $runKey -Name $runName -Value ('"' + $legacyHelper + '" --mpc-integration') -PropertyType String -Force | Out-Null
+    if (!(Test-Path -LiteralPath $settingsKey)) { New-Item -Path $settingsKey -Force | Out-Null }
+    New-ItemProperty -LiteralPath $settingsKey -Name 'MpcIntegration' -Value 1 -PropertyType DWord -Force | Out-Null
     Register-LegacyTask $legacyHelper
     Require ([bool](Integration-Task)) 'Failed to stage legacy scheduled task.'
 
@@ -149,8 +151,8 @@ try {
     Require ($helpers.Count -eq 0) 'Install left a background ARE-Audio-Renderer-Settings.exe process running.'
     Require (!(Integration-Task)) 'Upgrade install did not remove legacy recovery task.'
     Require (!((Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName)) 'Upgrade install did not remove legacy startup entry.'
-    Require ((MpcIntegration-Value) -eq 1) 'Default install did not enable in-process MPC-HC integration.'
-    Write-Output "${architecture}: upgrade cleanup removed legacy startup/task and launched zero background helpers."
+    Require ($null -eq (MpcIntegration-Value)) 'Upgrade install did not remove legacy MpcIntegration value.'
+    Write-Output "${architecture}: upgrade cleanup removed legacy startup/task/preference and launched zero background helpers."
 
     Run-Wrapper (Join-Path (Split-Path -Parent (Registered-Dll)) 'Uninstall.bat')
     Require (!(Registered-Dll)) 'Installed-folder uninstall left COM registration.'
@@ -182,8 +184,10 @@ try {
         }
         if ($previousStartup) { New-ItemProperty -LiteralPath $runKey -Name $runName -Value $previousStartup -PropertyType String -Force | Out-Null }
         else { Remove-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue }
-        if ($hadPreviousMpcIntegration) { Set-AreMpcIntegrationPreference $architecture ([bool]$previousMpcIntegration) }
-        else { Remove-AreMpcIntegrationPreference $architecture }
+        if ($hadPreviousMpcIntegration) {
+            if (!(Test-Path -LiteralPath $settingsKey)) { New-Item -Path $settingsKey -Force | Out-Null }
+            New-ItemProperty -LiteralPath $settingsKey -Name 'MpcIntegration' -Value ([int]$previousMpcIntegration) -PropertyType DWord -Force | Out-Null
+        } else { Remove-AreMpcIntegrationPreference $architecture }
         foreach ($item in $previousHelpers) {
             Start-Process -FilePath $item.ExecutablePath -ArgumentList '--mpc-integration' -WindowStyle Hidden | Out-Null
         }

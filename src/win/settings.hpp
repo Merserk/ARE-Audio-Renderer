@@ -17,6 +17,4 @@ HRESULT save_playback_options(const PlaybackOptions& options) noexcept;
 HRESULT save_processing_options(const ProcessingOptions& options) noexcept;
 [[nodiscard]] ResamplingOptions load_resampling_options() noexcept;
 HRESULT save_resampling_options(const ResamplingOptions& options) noexcept;
-[[nodiscard]] bool load_mpc_integration_enabled() noexcept;
-HRESULT save_mpc_integration_enabled(bool enabled) noexcept;
 } // namespace are::win

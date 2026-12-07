@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(ASIORenderEngine VERSION 0.3.6 LANGUAGES C CXX)
+project(ASIORenderEngine VERSION 0.3.7 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,14 +31,14 @@ if(WIN32)
 
   add_library(ASIORenderEngine SHARED
     src/win/filter.cpp src/win/property_page.cpp src/win/registration.cpp
-    src/win/dll.cpp src/win/mpc_integration.cpp src/win/mpc_diagnostics.cpp src/win/dialog_theme.cpp src/win/settings_frame.cpp src/win/exports.def resources/renderer.rc)
+    src/win/dll.cpp src/win/dialog_theme.cpp src/win/settings_frame.cpp src/win/exports.def resources/renderer.rc)
   target_link_libraries(ASIORenderEngine PRIVATE are_platform comctl32 dwmapi uxtheme)
   set_target_properties(ASIORenderEngine PROPERTIES PREFIX "" OUTPUT_NAME "ARE-Audio-Renderer")
 
   add_executable(arectl src/tools/arectl.cpp resources/control.rc)
   set_target_properties(arectl PROPERTIES OUTPUT_NAME "ARE-Audio-Renderer-Control")
   target_link_libraries(arectl PRIVATE are_platform)
-  add_executable(ASIORenderSettings WIN32 src/tools/settings_main.cpp src/tools/mpc_watcher.cpp resources/settings.rc)
+  add_executable(ASIORenderSettings WIN32 src/tools/settings_main.cpp resources/settings.rc)
   set_target_properties(ASIORenderSettings PROPERTIES OUTPUT_NAME "ARE-Audio-Renderer-Settings")
   target_link_libraries(ASIORenderSettings PRIVATE are_platform comctl32 shell32)
   foreach(target are_platform ASIORenderEngine arectl ASIORenderSettings)
@@ -88,33 +88,16 @@ if(BUILD_TESTING)
     add_executable(filter_tests tests/filter_tests.cpp)
     target_link_libraries(filter_tests PRIVATE are_platform)
     add_dependencies(filter_tests fake_asio_driver ASIORenderEngine)
-    add_executable(mpc_integration_tests tests/mpc_integration_tests.cpp)
-    target_link_libraries(mpc_integration_tests PRIVATE are_platform comctl32)
-    target_link_options(mpc_integration_tests PRIVATE /MANIFEST:EMBED "/MANIFESTINPUT:${CMAKE_CURRENT_SOURCE_DIR}/resources/app.manifest")
-    add_dependencies(mpc_integration_tests ASIORenderEngine ASIORenderSettings)
-    if(CMAKE_SIZEOF_VOID_P EQUAL 8)
-      set(mpc_fixture_name mpc-hc64)
-    else()
-      set(mpc_fixture_name mpc-hc)
-    endif()
-    set_target_properties(mpc_integration_tests PROPERTIES OUTPUT_NAME ${mpc_fixture_name}
-      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/mpc-integration-fixture")
-    add_test(NAME mpc_settings_button_integration COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
-      -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_mpc_integration_tests.ps1"
-      -Fixture $<TARGET_FILE:mpc_integration_tests> -Dll $<TARGET_FILE:ASIORenderEngine> -Helper $<TARGET_FILE:ASIORenderSettings>)
-    set_tests_properties(mpc_settings_button_integration PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
     add_test(NAME mpc_hc_profile_compatibility COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/mpc_compatibility_tests.ps1" -TestDirectory "${CMAKE_CURRENT_BINARY_DIR}/compatibility-tests")
     set_tests_properties(mpc_hc_profile_compatibility PROPERTIES TIMEOUT 30)
     add_test(NAME stage_installer_test_package COMMAND ${CMAKE_COMMAND} --install "${CMAKE_CURRENT_BINARY_DIR}"
       --config $<CONFIG> --prefix "${CMAKE_CURRENT_BINARY_DIR}/installer-package")
     set_tests_properties(stage_installer_test_package PROPERTIES FIXTURES_SETUP installer_package)
-    add_test(NAME mpc_helper_recovery_installation COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+    add_test(NAME installer_and_upgrade_cleanup COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
       -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/installer_tests.ps1"
       -PackageDirectory "${CMAKE_CURRENT_BINARY_DIR}/installer-package"
       -TestDirectory "${CMAKE_CURRENT_BINARY_DIR}/installer-tests")
-    set_tests_properties(mpc_helper_recovery_installation PROPERTIES FIXTURES_REQUIRED installer_package TIMEOUT 180 RUN_SERIAL TRUE)
-    add_executable(mpc_live_probe tests/mpc_live_probe.cpp)
-    target_link_libraries(mpc_live_probe PRIVATE are_platform)
+    set_tests_properties(installer_and_upgrade_cleanup PROPERTIES FIXTURES_REQUIRED installer_package TIMEOUT 180 RUN_SERIAL TRUE)
     add_test(NAME directshow_filter_contract COMMAND filter_tests $<TARGET_FILE:ASIORenderEngine> $<TARGET_FILE:fake_asio_driver>)
     set_tests_properties(asio_engine_contract PROPERTIES TIMEOUT 30)
     set_tests_properties(directshow_filter_contract PROPERTIES TIMEOUT 90)

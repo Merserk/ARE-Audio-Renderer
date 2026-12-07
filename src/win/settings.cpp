@@ -73,14 +73,4 @@ HRESULT save_resampling_options(const ResamplingOptions& options) noexcept {
     const DWORD algorithm=DWORD(options.algorithm);
     return win_error(RegSetValueExW(key.get(),L"SrcAlgorithm",0,REG_DWORD,reinterpret_cast<const BYTE*>(&algorithm),sizeof(algorithm)));
 }
-bool load_mpc_integration_enabled() noexcept {
-    return read_dword(L"MpcIntegration", 1) != 0;
-}
-HRESULT save_mpc_integration_enabled(bool enabled) noexcept {
-    RegKey key;
-    const auto created = RegCreateKeyExW(HKEY_CURRENT_USER, settings_registry_path, 0, nullptr, 0, KEY_WRITE, nullptr, key.put(), nullptr);
-    if (created != ERROR_SUCCESS) return win_error(created);
-    const DWORD value = enabled ? 1u : 0u;
-    return win_error(RegSetValueExW(key.get(), L"MpcIntegration", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&value), sizeof(value)));
-}
 } // namespace are::win

@@ -53,6 +53,6 @@ if ($LASTEXITCODE -ne 0) { throw 'Renderer registration failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'Renderer verification failed.' }
 if (!$NoMpcConfiguration) { Set-AreMpcCompatibility $MpcHcPath }
 Remove-AreIntegrationStartup $architecture
-Set-AreMpcIntegrationPreference $architecture (!$NoMpcIntegration)
+Remove-AreMpcIntegrationPreference $architecture
 Write-Host "Installed $architecture renderer at $target. Restart MPC-HC to load this version."
 if (!$NoSettings) { Start-Process -FilePath (Join-Path $target 'ARE-Audio-Renderer-Settings.exe') -WorkingDirectory $target -Wait }

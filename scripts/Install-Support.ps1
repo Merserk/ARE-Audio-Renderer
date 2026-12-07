@@ -24,13 +24,6 @@ function Remove-AreIntegrationStartup([string]$Architecture) {
     }
 }
 
-function Set-AreMpcIntegrationPreference([string]$Architecture, [bool]$Enabled) {
-    $settingsKey = "HKCU:\Software\ASIO Render Engine\$Architecture"
-    if (!(Test-Path -LiteralPath $settingsKey)) { New-Item -Path $settingsKey -Force | Out-Null }
-    $value = if ($Enabled) { 1 } else { 0 }
-    New-ItemProperty -LiteralPath $settingsKey -Name 'MpcIntegration' -Value $value -PropertyType DWord -Force | Out-Null
-}
-
 function Remove-AreMpcIntegrationPreference([string]$Architecture) {
     $settingsKey = "HKCU:\Software\ASIO Render Engine\$Architecture"
     if (Test-Path -LiteralPath $settingsKey) {

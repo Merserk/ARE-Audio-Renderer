@@ -105,10 +105,17 @@ int wmain(int argc, wchar_t** argv) {
         auto get_class = reinterpret_cast<GetClass>(GetProcAddress(library.module,"DllGetClassObject"));
         auto can_unload = reinterpret_cast<HRESULT(WINAPI*)()>(GetProcAddress(library.module,"DllCanUnloadNow"));
         require(get_class && can_unload, "missing COM exports");
+        require(!GetProcAddress(library.module, "AREMpcSettingsHook") &&
+                !GetProcAddress(library.module, "AREMpcSettingsReturnHook"),
+                "renderer DLL must not export player window hooks");
         {
             ComPtr<IClassFactory> factory;
             success(get_class(clsid_renderer, IID_PPV_ARGS(factory.GetAddressOf())), "renderer factory failed");
             ComPtr<IBaseFilter> filter; success(factory->CreateInstance(nullptr, IID_PPV_ARGS(filter.GetAddressOf())), "renderer construction failed");
+            ComPtr<ISpecifyPropertyPages> property_pages; success(filter.As(&property_pages), "missing ISpecifyPropertyPages interface");
+            CAUUID pages{}; success(property_pages->GetPages(&pages), "GetPages failed");
+            require(pages.cElems == 1 && pages.pElems && pages.pElems[0] == clsid_settings_page, "unexpected property page CLSID");
+            CoTaskMemFree(pages.pElems);
             ComPtr<IAMFilterMiscFlags> flags; success(filter.As(&flags), "missing renderer flags"); require(flags->GetMiscFlags() == AM_FILTER_MISC_FLAGS_IS_RENDERER, "wrong renderer flags");
             ComPtr<IReferenceClock> clock; success(filter.As(&clock), "missing audio clock");
             ComPtr<IUnknown> filter_identity, clock_identity; filter.As(&filter_identity); clock.As(&clock_identity);
