@@ -1,6 +1,8 @@
 #include "fake_asio.hpp"
 #include "win/engine.hpp"
 #include "win/media.hpp"
+#include <ks.h>
+#include <ksmedia.h>
 #include <cstring>
 #include <future>
 #include <iostream>
@@ -365,6 +367,111 @@ int main() {
         mt.cbFormat = sizeof(WAVEFORMATEX);
         reinterpret_cast<WAVEFORMATEX*>(mt.pbFormat)->nBlockAlign = 5;
         require(!parse_media_type(mt), "malformed block alignment accepted"); free_media_type(mt);
+        // Audio Switcher / DirectShow WAVEFORMATEXTENSIBLE compatibility cases.
+        {
+            auto make_ext = [](WORD channels, DWORD rate, WORD bits, WORD valid_bits, DWORD mask, GUID subformat, GUID mt_subtype) {
+                AM_MEDIA_TYPE m{};
+                m.majortype = MEDIATYPE_Audio;
+                m.subtype = mt_subtype;
+                m.bFixedSizeSamples = TRUE;
+                m.lSampleSize = channels * (bits / 8);
+                m.formattype = FORMAT_WaveFormatEx;
+                m.cbFormat = sizeof(WAVEFORMATEXTENSIBLE);
+                m.pbFormat = static_cast<BYTE*>(CoTaskMemAlloc(m.cbFormat));
+                WAVEFORMATEXTENSIBLE ext{};
+                ext.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+                ext.Format.nChannels = channels;
+                ext.Format.nSamplesPerSec = rate;
+                ext.Format.wBitsPerSample = bits;
+                ext.Format.nBlockAlign = WORD(channels * (bits / 8));
+                ext.Format.nAvgBytesPerSec = rate * ext.Format.nBlockAlign;
+                ext.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+                ext.Samples.wValidBitsPerSample = valid_bits;
+                ext.dwChannelMask = mask;
+                ext.SubFormat = subformat;
+                std::memcpy(m.pbFormat, &ext, sizeof(ext));
+                return m;
+            };
+            // wValidBitsPerSample == 0 means full container bit depth.
+            auto ext_zero_valid = make_ext(2, 48000, 24, 0, 0x3, KSDATAFORMAT_SUBTYPE_PCM, MEDIASUBTYPE_PCM);
+            auto parsed = parse_media_type(ext_zero_valid);
+            require(parsed && parsed->valid_bits == 24 && parsed->container_bits == 24 && parsed->kind == SampleKind::integer,
+                    "WAVEFORMATEXTENSIBLE with wValidBitsPerSample=0 rejected");
+            free_media_type(ext_zero_valid);
+            // Float32 extensible labeled with MEDIASUBTYPE_PCM or FOURCCMap(0xFFFE).
+            constexpr GUID extensible_guid{0x0000fffe, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+            for (const auto& st : {MEDIASUBTYPE_IEEE_FLOAT, MEDIASUBTYPE_PCM, GUID_NULL, extensible_guid}) {
+                auto ext_flt = make_ext(6, 48000, 32, 32, 0x3f, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, st);
+                parsed = parse_media_type(ext_flt);
+                require(parsed && parsed->kind == SampleKind::float32 && parsed->channels == 6 && parsed->channel_mask == 0x3f,
+                        "WAVEFORMATEXTENSIBLE Float32 subtype rejected");
+                free_media_type(ext_flt);
+            }
+            // Mismatched dwChannelMask (e.g. SPEAKER_ALL) falls back to mask 0.
+            auto ext_bad_mask = make_ext(6, 48000, 16, 16, 0x80000000u, KSDATAFORMAT_SUBTYPE_PCM, MEDIASUBTYPE_PCM);
+            parsed = parse_media_type(ext_bad_mask);
+            require(parsed && parsed->channels == 6 && parsed->channel_mask == 0,
+                    "WAVEFORMATEXTENSIBLE SPEAKER_ALL mask rejected instead of fallback");
+            free_media_type(ext_bad_mask);
+            // Compressed SubFormat (e.g. IEC61937 bitstream) must still be rejected.
+            constexpr GUID fake_compressed{0x00000092, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+            auto ext_compressed = make_ext(2, 48000, 16, 16, 0x3, fake_compressed, MEDIASUBTYPE_PCM);
+            require(!parse_media_type(ext_compressed), "compressed WAVEFORMATEXTENSIBLE accepted");
+            free_media_type(ext_compressed);
+        }
+        // In-place dynamic track switch (reconfigure) avoids ASIO reinit when
+        // output channels and device sample rate stay unchanged, and reopens
+        // cleanly when native output channels or exact device rate change.
+        {
+            FakeConfig config; config.output_channels = 2;
+            Fixture dyn(config); dyn.settings.keep_device_rate = TRUE;
+            require(dyn.engine->open(dyn.source, dyn.settings) == S_OK, "dynamic reconfigure setup failed");
+            require(dyn.engine->start(dyn.clock->now(), dyn.clock->now()) == S_OK, "dynamic reconfigure start failed");
+            std::vector<std::int16_t> pcm16(128 * 2, 10000);
+            require(dyn.engine->submit(std::as_bytes(std::span(pcm16)), 0) == S_OK, "dynamic initial submit failed");
+            dyn.driver->pump();
+            // Switch to 5.1 Float32 (downmixed to 2 outputs): zero ASIO stop/dispose!
+            SourceFormat surround_f32{SampleKind::float32, 48000, 6, 32, 32, 0x3f};
+            require(dyn.engine->reconfigure(surround_f32, dyn.settings) == S_OK, "in-place 5.1 float32 reconfigure failed");
+            require(dyn.engine->channel_status().downmix && dyn.engine->channel_status().output_channels == 2, "5.1 reconfigure status wrong");
+            require(dyn.driver->starts == 1 && dyn.driver->stops == 0 && dyn.driver->disposals == 0, "in-place 5.1 reconfigure restarted ASIO");
+            require(dyn.engine->start(dyn.clock->now(), dyn.clock->now()) == S_OK, "post-5.1 reconfigure start failed");
+            std::vector<float> flt6(128 * 6, 0.25f);
+            require(dyn.engine->submit(std::as_bytes(std::span(flt6)), 0) == S_OK, "5.1 reconfigure submit failed");
+            dyn.driver->pump();
+            // Switch to mono 44.1 kHz (duplicated to 2 outputs + SRC): still zero ASIO restart!
+            SourceFormat mono44{SampleKind::integer, 44100, 1, 16, 16, 0x4};
+            require(dyn.engine->reconfigure(mono44, dyn.settings) == S_OK, "in-place mono 44.1k reconfigure failed");
+            require(dyn.engine->channel_status().mono_duplicate && dyn.engine->processing_status().resampling, "mono 44.1k reconfigure status wrong");
+            require(dyn.driver->starts == 1 && dyn.driver->stops == 0 && dyn.driver->disposals == 0 && dyn.driver->rate_changes == 0,
+                    "in-place mono 44.1k reconfigure restarted ASIO");
+            // Switch back to stereo 48 kHz 16-bit + test stereo balance.
+            require(dyn.engine->reconfigure(dyn.source, dyn.settings) == S_OK, "in-place stereo restore failed");
+            require(dyn.driver->starts == 1 && dyn.driver->stops == 0 && dyn.driver->disposals == 0, "in-place stereo restore restarted ASIO");
+            dyn.engine->set_balance(-10000);
+            require(dyn.engine->submit(std::as_bytes(std::span(pcm16)), 0) == S_OK, "balance submit failed");
+            require(dyn.engine->start(dyn.clock->now(), dyn.clock->now()) == S_OK, "balance start failed");
+            dyn.driver->pump();
+            std::int32_t left_sample{}, right_sample{};
+            std::memcpy(&left_sample, dyn.driver->last_output(0).data(), 4);
+            std::memcpy(&right_sample, dyn.driver->last_output(1).data(), 4);
+            require(left_sample == 10000 * 65536 && right_sample == 0, "engine full-left balance failed");
+            dyn.engine->close();
+        }
+        {
+            // Native 8-channel device + exact rate: channel count or rate change must reopen ASIO.
+            FakeConfig config; config.output_channels = 8;
+            Fixture native_dyn(config); native_dyn.settings.keep_device_rate = FALSE;
+            require(native_dyn.engine->open(native_dyn.source, native_dyn.settings) == S_OK, "native dyn setup failed");
+            SourceFormat surround6{SampleKind::integer, 48000, 6, 16, 16, 0x3f};
+            require(native_dyn.engine->reconfigure(surround6, native_dyn.settings) == S_OK, "native 6ch reopen failed");
+            require(native_dyn.engine->channel_status().output_channels == 6 && native_dyn.driver->disposals == 1, "native 6ch did not reopen ASIO buffers");
+            SourceFormat surround6_44{SampleKind::integer, 44100, 6, 16, 16, 0x3f};
+            require(native_dyn.engine->reconfigure(surround6_44, native_dyn.settings) == S_OK, "native 44.1k reopen failed");
+            require(native_dyn.engine->status().sample_rate == 44100 && native_dyn.driver->rate_changes >= 1 && native_dyn.driver->disposals == 2,
+                    "exact-rate track switch did not change ASIO device sample rate");
+            native_dyn.engine->close();
+        }
         // DirectShow clock advisories and cancellation use actual Windows handles.
         ComPtr<IReferenceClock> clock; clock.Attach(new ReferenceClock(std::make_shared<ClockTimeline>()));
         Handle event(CreateEventW(nullptr, FALSE, FALSE, nullptr));

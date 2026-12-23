@@ -14,6 +14,11 @@ try {
         & cmake --install "out/$arch" --config Release --prefix "out/package/$arch"
         if ($LASTEXITCODE -ne 0) { throw 'Packaging failed.' }
     }
-    & python scripts/Package-Release.py --replace --architecture $Architecture
+    $pythonCmd = 'python'
+    try {
+        & python --version 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { $pythonCmd = 'py' }
+    } catch { $pythonCmd = 'py' }
+    & $pythonCmd scripts/Package-Release.py --replace --architecture $Architecture
     if ($LASTEXITCODE -ne 0) { throw 'Release archive creation failed.' }
 } finally { Pop-Location }

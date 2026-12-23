@@ -77,6 +77,19 @@ HRESULT Engine::check_asio(ASIOError code, const wchar_t* operation) {
 HRESULT Engine::open(const SourceFormat& format, const Settings& settings, ProcessingOptions processing, ResamplingOptions resampling, double rate) {
     return invoke([this, format, settings, processing, resampling, rate] { return open_impl(format, settings, processing, resampling, rate); });
 }
+HRESULT Engine::reconfigure(const SourceFormat& format, const Settings& settings, ProcessingOptions processing, ResamplingOptions resampling, double rate) {
+    return invoke([this, format, settings, processing, resampling, rate] { return reconfigure_impl(format, settings, processing, resampling, rate); });
+}
+void Engine::update_detail() {
+    const auto output_channels = channel_mapper_.output_channels();
+    detail_ = converter_.active() ? resampling_.algorithm == SrcAlgorithm::sinc
+        ? L"Sinc (SoX) Float64 linear-phase SRC: 33-bit design precision / 0.2% Nyquist transition band. Conversion is not bit-perfect."
+        : L"r8brain Float64 linear-phase SRC: 0.5% transition band / 218 dB stop-band target. Conversion is not bit-perfect."
+        : precision_reduced_ ? L"Output format conversion. Integer quantization uses TPDF dither; converted audio is not bit-perfect."
+        : L"Matching rates: SRC bypassed. Unity gain preserves steady samples; lower volume or smoothing modifies samples.";
+    if (channel_mapper_.downmix()) detail_ = std::format(L"{} channels mixed to {} with clipping headroom. Downmixing changes samples. ", source_.channels, output_channels) + detail_;
+    else if (channel_mapper_.duplicate_mono()) detail_ = L"Mono duplicated to both stereo outputs. " + detail_;
+}
 HRESULT Engine::open_impl(const SourceFormat& format, const Settings& settings, ProcessingOptions processing, ResamplingOptions resampling, double playback_rate) {
     close_impl();
     error_.store(S_OK); notices_.store(0); detail_.clear(); driver_name_.clear(); format_text_.clear();
@@ -105,7 +118,8 @@ HRESULT Engine::open_impl(const SourceFormat& format, const Settings& settings, 
     if (FAILED(check_asio(driver_->getChannels(&inputs, &outputs), L"Read channels"))) return fail_close(error());
     if (outputs <= 0 || settings.first_channel >= UINT(outputs))
         return fail_close(fail(VFW_E_TYPE_NOT_ACCEPTED, L"The selected first output channel is not available on this ASIO device."));
-    try { channel_mapper_.configure(format, std::uint16_t(std::min<UINT>(32, UINT(outputs) - settings.first_channel))); }
+    available_outputs_ = std::uint16_t(std::min<UINT>(32, UINT(outputs) - settings.first_channel));
+    try { channel_mapper_.configure(format, available_outputs_); }
     catch (const std::exception& exception) { return fail_close(fail(VFW_E_TYPE_NOT_ACCEPTED, widen(exception.what()))); }
     const auto output_channels = channel_mapper_.output_channels();
     ASIOSampleRate rate = 0;
@@ -176,15 +190,46 @@ HRESULT Engine::open_impl(const SourceFormat& format, const Settings& settings, 
     if (std::ranges::any_of(formats_, [&](const OutputFormat& f) { return f.kind != output.kind || f.valid_bits != output.valid_bits || f.container_bits != output.container_bits; })) format_text_ += L" (mixed channel formats)";
     first_timestamp_.store(no_timestamp); delivered_.store(0); underruns_.store(0); overloads_.store(0);
     last_delivery_end_.store(0); eos_.store(false); accepting_.store(true); opened_.store(true);
+    output_mask_.store(channel_mapper_.output_mask(), std::memory_order_release);
     processor_.configure(output_rate_); transitioning_.store(false); silent_callbacks_.store(0);
     callback_generation_ = restart_generation_.load(); prerolled_ = false;
-    detail_ = converter_.active() ? resampling.algorithm==SrcAlgorithm::sinc
-        ? L"Sinc (SoX) Float64 linear-phase SRC: 33-bit design precision / 0.2% Nyquist transition band. Conversion is not bit-perfect."
-        : L"r8brain Float64 linear-phase SRC: 0.5% transition band / 218 dB stop-band target. Conversion is not bit-perfect."
-        : precision_reduced_ ? L"Output format conversion. Integer quantization uses TPDF dither; converted audio is not bit-perfect."
-        : L"Matching rates: SRC bypassed. Unity gain preserves steady samples; lower volume or smoothing modifies samples.";
-    if (channel_mapper_.downmix()) detail_ = std::format(L"{} channels mixed to {} with clipping headroom. Downmixing changes samples. ", source_.channels, output_channels) + detail_;
-    else if (channel_mapper_.duplicate_mono()) detail_ = L"Mono duplicated to both stereo outputs. " + detail_;
+    update_detail();
+    return S_OK;
+}
+HRESULT Engine::reconfigure_impl(const SourceFormat& format, const Settings& settings, ProcessingOptions processing, ResamplingOptions resampling, double playback_rate) {
+    if (!format.valid()) { close_impl(); return fail(VFW_E_TYPE_NOT_ACCEPTED, L"Unsupported PCM format."); }
+    if (!valid_playback_rate(playback_rate)) { close_impl(); return fail(E_INVALIDARG, L"Playback speed must be between 0.05x and 128x."); }
+    if (processing.output_bits && processing.output_bits != 16 && processing.output_bits != 24 && processing.output_bits != 32) {
+        close_impl(); return fail(E_INVALIDARG, L"Output PCM precision must be Auto, 16, 24 or 32 bits.");
+    }
+    if (!valid_src(resampling.algorithm)) { close_impl(); return fail(E_INVALIDARG, L"SRC algorithm must be r8brain or Sinc."); }
+    if (!opened() || FAILED(error()) || !driver_ || !buffers_created_)
+        return open_impl(format, settings, processing, resampling, playback_rate);
+    ChannelMapper next_mapper;
+    try { next_mapper.configure(format, available_outputs_); }
+    catch (const std::exception& exception) { close_impl(); return fail(VFW_E_TYPE_NOT_ACCEPTED, widen(exception.what())); }
+    const bool same_outputs = next_mapper.output_channels() == channel_mapper_.output_channels();
+    const bool same_rate = settings.keep_device_rate || format.rate == output_rate_;
+    if (!same_outputs || !same_rate)
+        return open_impl(format, settings, processing, resampling, playback_rate);
+    pause_impl();
+    source_ = format;
+    processing_ = processing;
+    resampling_ = resampling;
+    channel_mapper_ = std::move(next_mapper);
+    precision_reduced_ = processing.output_bits && (format.kind != SampleKind::integer || format.valid_bits > processing.output_bits);
+    for (const auto& output : formats_) precision_reduced_ = precision_reduced_ || !is_lossless(format, output);
+    try {
+        configure_processing(playback_rate);
+    } catch (const std::exception& error) {
+        close_impl();
+        return fail(E_FAIL, L"Cannot initialize sample processing: " + widen(error.what()));
+    }
+    output_mask_.store(channel_mapper_.output_mask(), std::memory_order_release);
+    first_timestamp_.store(no_timestamp); delivered_.store(0); last_delivery_end_.store(0);
+    eos_.store(false); producer_timestamp_ = no_timestamp; accepting_.store(true);
+    restart_generation_.fetch_add(1, std::memory_order_release);
+    update_detail();
     return S_OK;
 }
 void Engine::disable_consumer() {
@@ -453,8 +498,8 @@ void Engine::render(long index, const ASIOTime* time) noexcept {
     for (std::size_t c = 0; c < buffers_.size(); ++c)
         planar[c] = {formats_[c], {static_cast<std::byte*>(buffers_[c].buffers[index]), std::size_t(buffer_frames_) * formats_[c].sample_bytes()},
             !consuming || is_lossless(queue_format_,formats_[c]) ? std::span<const double>{} : std::span<const double>{normalized_.data()+c*buffer_frames_,buffer_frames_}};
-    processor_.process({planar.data(), buffers_.size()}, buffer_frames_, first_offset, offset, volume_db100_.load(), smooth_.load(),
-        std::uint16_t(processing_.output_bits),consuming && quantize_input_);
+    processor_.process({planar.data(), buffers_.size()}, buffer_frames_, first_offset, offset, volume_db100_.load(std::memory_order_acquire), smooth_.load(std::memory_order_acquire),
+        std::uint16_t(processing_.output_bits), consuming && quantize_input_, balance_db100_.load(std::memory_order_acquire), output_mask_.load(std::memory_order_acquire));
     transitioning_.store(processor_.transitioning(), std::memory_order_release);
     if (processor_.silent()) silent_callbacks_.fetch_add(1); else silent_callbacks_.store(0);
     if (offset > first_offset) last_delivery_end_.store(now + frames_time(offset + latency_.load(), output_rate_), std::memory_order_release);

@@ -100,20 +100,20 @@ try {
     New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
     $env:LOCALAPPDATA = Join-Path $testRoot 'LocalAppData'
     $install = Join-Path $package 'Install.cmd'
-    Run-Wrapper $install '-NoSettings -NoMpcIntegration'
-    Require (!(Integration-Task)) '-NoMpcIntegration left a recovery task.'
-    Require (!((Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName)) '-NoMpcIntegration left a startup entry.'
-    Require ($null -eq (MpcIntegration-Value)) '-NoMpcIntegration left a legacy MpcIntegration value.'
+    Run-Wrapper $install '-NoSettings'
+    Require (!(Integration-Task)) 'Install left a recovery task.'
+    Require (!((Get-ItemProperty -LiteralPath $runKey -Name $runName -ErrorAction SilentlyContinue).$runName)) 'Install left a startup entry.'
+    Require ($null -eq (MpcIntegration-Value)) 'Install left a legacy MpcIntegration value.'
     $originalTarget = Registered-Dll
     Require ((Split-Path -Parent $originalTarget) -eq (Join-Path $env:LOCALAPPDATA "ARE Audio Renderer\$architecture\$version")) 'Clean install used an unexpected path.'
     $originalHash = Get-AreFileHash $originalTarget
     $streams += [IO.File]::Open($originalTarget, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    Run-Wrapper $install '-NoSettings -NoMpcIntegration'
+    Run-Wrapper $install '-NoSettings'
     Require ((Registered-Dll) -eq $originalTarget) 'Identical reinstall did not reuse its loaded DLL.'
     Run-Wrapper (Join-Path $package 'Uninstall.bat')
     Require (!(Registered-Dll)) 'Uninstall left COM registration.'
     Require ($null -eq (MpcIntegration-Value)) 'Uninstall left MpcIntegration preference.'
-    Run-Wrapper $install '-NoSettings -NoMpcIntegration'
+    Run-Wrapper $install '-NoSettings'
     Require ((Registered-Dll) -eq $originalTarget) 'Uninstall/reinstall failed while the old DLL was locked.'
     Write-Output "${architecture}: identical DLL lock and uninstall/reinstall passed."
 
@@ -124,13 +124,13 @@ try {
     $append = [IO.File]::Open($variantDll, [IO.FileMode]::Append)
     try { $marker = [Text.Encoding]::ASCII.GetBytes('ARE same-version installer regression'); $append.Write($marker, 0, $marker.Length) }
     finally { $append.Dispose() }
-    Run-Wrapper (Join-Path $variant 'Install.cmd') '-NoSettings -NoMpcIntegration'
+    Run-Wrapper (Join-Path $variant 'Install.cmd') '-NoSettings'
     $variantTarget = Registered-Dll
     Require ($variantTarget -ne $originalTarget -and (Split-Path -Leaf (Split-Path -Parent $variantTarget)) -like 'build-*') 'Changed same-version binary did not get another payload directory.'
     Require ((Get-AreFileHash $originalTarget) -eq $originalHash) 'Changed install overwrote the locked original binary.'
     Require (Test-AreSameFile $variantDll $variantTarget) 'Changed payload was not installed correctly.'
     $streams += [IO.File]::Open($variantTarget, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-    Run-Wrapper (Join-Path $variant 'Install.cmd') '-NoSettings -NoMpcIntegration'
+    Run-Wrapper (Join-Path $variant 'Install.cmd') '-NoSettings'
     Require ((Registered-Dll) -eq $variantTarget) 'Repeated changed-payload install did not reuse identical files.'
     Write-Output "${architecture}: changed same-version binary with the old DLL locked passed."
 
@@ -161,7 +161,7 @@ try {
     Require ($null -eq (MpcIntegration-Value)) 'Uninstall left MpcIntegration preference.'
     $helpers = @(Get-CimInstance Win32_Process -Filter "Name = 'ARE-Audio-Renderer-Settings.exe'" | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($helperRoot, [StringComparison]::OrdinalIgnoreCase) })
     Require ($helpers.Count -eq 0) 'Uninstall left a settings process running.'
-    Run-Wrapper $install '-NoSettings -NoMpcIntegration'
+    Run-Wrapper $install '-NoSettings'
     Require (Test-AreSameFile (Join-Path $package 'ARE-Audio-Renderer.dll') (Registered-Dll)) 'Final reinstall failed.'
     Write-Output "${architecture}: CMD flag forwarding, legacy cleanup, zero background process and installed-folder uninstall passed."
 } finally {

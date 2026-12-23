@@ -5,6 +5,11 @@
 #include <cstring>
 
 namespace are::win {
+namespace {
+// DirectShow WaveParser/splitters sometimes label WAVE_FORMAT_EXTENSIBLE with
+// FOURCCMap(WAVE_FORMAT_EXTENSIBLE) = {0000FFFE-0000-0010-8000-00AA00389B71}.
+constexpr GUID mediasubtype_extensible{0x0000fffe, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71}};
+}
 std::optional<SourceFormat> parse_media_type(const AM_MEDIA_TYPE& mt) noexcept {
     constexpr auto pcm_header_size = offsetof(WAVEFORMATEX, cbSize);
     if (mt.majortype != MEDIATYPE_Audio || mt.formattype != FORMAT_WaveFormatEx || !mt.pbFormat || mt.cbFormat < pcm_header_size) return {};
@@ -23,19 +28,27 @@ std::optional<SourceFormat> parse_media_type(const AM_MEDIA_TYPE& mt) noexcept {
     result.container_bits = wave.wBitsPerSample;
     result.valid_bits = wave.wBitsPerSample;
     GUID subtype{};
+    bool extensible = false;
     if (wave.wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
         if (wave.cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX) || mt.cbFormat < sizeof(WAVEFORMATEXTENSIBLE)) return {};
         WAVEFORMATEXTENSIBLE ext{};
         std::memcpy(&ext, mt.pbFormat, sizeof(ext));
+        extensible = true;
         subtype = ext.SubFormat;
-        result.valid_bits = ext.Samples.wValidBitsPerSample;
+        // Per WAVEFORMATEXTENSIBLE spec, 0 means all container bits are valid.
+        result.valid_bits = ext.Samples.wValidBitsPerSample ? ext.Samples.wValidBitsPerSample : wave.wBitsPerSample;
         result.channel_mask = ext.dwChannelMask;
-        if (result.channel_mask && std::popcount(result.channel_mask) != result.channels) return {};
+        // Fall back to conventional speaker order if a muxer/filter supplies a
+        // mismatched mask (e.g. SPEAKER_ALL) rather than rejecting playback.
+        if (result.channel_mask && std::popcount(result.channel_mask) != result.channels) result.channel_mask = 0;
     } else if (wave.wFormatTag == WAVE_FORMAT_PCM) subtype = KSDATAFORMAT_SUBTYPE_PCM;
     else if (wave.wFormatTag == WAVE_FORMAT_IEEE_FLOAT) subtype = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
     else return {};
-    if (subtype == KSDATAFORMAT_SUBTYPE_PCM && mt.subtype == MEDIASUBTYPE_PCM) result.kind = SampleKind::integer;
-    else if (subtype == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && mt.subtype == MEDIASUBTYPE_IEEE_FLOAT) {
+    const bool extensible_subtype_ok = extensible && (mt.subtype == subtype || mt.subtype == MEDIASUBTYPE_PCM ||
+        mt.subtype == GUID_NULL || mt.subtype == mediasubtype_extensible);
+    if (subtype == KSDATAFORMAT_SUBTYPE_PCM && (mt.subtype == MEDIASUBTYPE_PCM || mt.subtype == GUID_NULL || extensible_subtype_ok)) {
+        result.kind = SampleKind::integer;
+    } else if (subtype == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && (mt.subtype == MEDIASUBTYPE_IEEE_FLOAT || mt.subtype == GUID_NULL || extensible_subtype_ok)) {
         result.kind = result.container_bits == 64 ? SampleKind::float64 : SampleKind::float32;
     } else return {};
     if (!result.valid() || wave.nBlockAlign != result.frame_bytes() ||

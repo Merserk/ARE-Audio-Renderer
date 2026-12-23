@@ -45,6 +45,7 @@ private:
     ComPtr<IASIORenderChannels> channels_;
     ComPtr<IASIORenderApply> apply_;
     ComPtr<IMediaSeeking> seeking_;
+    ComPtr<IBasicAudio> audio_;
     std::wstring apply_message_;
     std::vector<Device> devices_;
     HWND viewport_{};

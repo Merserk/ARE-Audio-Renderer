@@ -104,9 +104,9 @@ STDMETHODIMP SettingsPage::GetPageInfo(PROPPAGEINFO* info) {
     return S_OK;
 }
 STDMETHODIMP SettingsPage::SetObjects(ULONG count, IUnknown** objects) {
-    if (!count) { settings_.Reset(); live_status_.Reset(); playback_.Reset(); processing_.Reset(); resampling_.Reset(); channels_.Reset(); apply_.Reset(); seeking_.Reset(); return S_OK; }
+    if (!count) { settings_.Reset(); live_status_.Reset(); playback_.Reset(); processing_.Reset(); resampling_.Reset(); channels_.Reset(); apply_.Reset(); seeking_.Reset(); audio_.Reset(); return S_OK; }
     if (count != 1 || !objects || !objects[0]) return E_INVALIDARG;
-    settings_.Reset(); live_status_.Reset(); playback_.Reset(); processing_.Reset(); resampling_.Reset(); channels_.Reset(); apply_.Reset(); seeking_.Reset();
+    settings_.Reset(); live_status_.Reset(); playback_.Reset(); processing_.Reset(); resampling_.Reset(); channels_.Reset(); apply_.Reset(); seeking_.Reset(); audio_.Reset();
     const auto hr = objects[0]->QueryInterface(IID_PPV_ARGS(settings_.GetAddressOf()));
     if (SUCCEEDED(hr)) objects[0]->QueryInterface(IID_PPV_ARGS(live_status_.GetAddressOf()));
     if (SUCCEEDED(hr)) objects[0]->QueryInterface(IID_PPV_ARGS(playback_.GetAddressOf()));
@@ -115,6 +115,7 @@ STDMETHODIMP SettingsPage::SetObjects(ULONG count, IUnknown** objects) {
     if (SUCCEEDED(hr)) objects[0]->QueryInterface(IID_PPV_ARGS(channels_.GetAddressOf()));
     if (SUCCEEDED(hr)) objects[0]->QueryInterface(IID_PPV_ARGS(apply_.GetAddressOf()));
     if (SUCCEEDED(hr)) objects[0]->QueryInterface(IID_PPV_ARGS(seeking_.GetAddressOf()));
+    if (SUCCEEDED(hr)) objects[0]->QueryInterface(IID_PPV_ARGS(audio_.GetAddressOf()));
     if (SUCCEEDED(hr) && window_) initialize();
     return hr;
 }
@@ -361,7 +362,7 @@ void SettingsPage::refresh_status() {
     if (FAILED(status.error)) text = std::format(L"Error 0x{:08X}: {}", UINT(status.error), status.detail);
     else if (!apply_message_.empty() && apply_message_ != L"Settings saved.") text = apply_message_;
     else if (live.settings_pending) text = L"Settings saved. Click Apply to restart the audio engine.";
-    else if (!live.in_graph) text = L"No active ARE playback. If media is playing, select ARE output and disable MPC-HC's internal Audio Switcher.";
+    else if (!live.in_graph) text = L"No active ARE playback. Select ARE output in MPC-HC (disable Audio Switcher only on MPC-HC < 2.8.6).";
     else if (!status.opened) text = L"Start playback to see output details.";
     else if (!signal_available) text=L"Processing status unavailable.";
     else {
@@ -372,8 +373,11 @@ void SettingsPage::refresh_status() {
         if (conversion.precision_reduced) add(L"output conversion");
         if (routing.downmix) add(L"channel downmix");
         else if (routing.mono_duplicate) add(L"mono to both outputs");
+        long balance{};
+        if (audio_) audio_->get_Balance(&balance);
         if (signal.volume_db100==-10000) add(L"mute");
         else if (signal.volume_db100!=0) add(L"volume adjustment");
+        if (balance!=0 && signal.volume_db100!=-10000) add(L"balance");
         if (signal.transitioning) add(L"transition smoothing");
         text=processing.empty() ? signal.smooth_transitions ? L"Decoded samples preserved between transitions." : L"Decoded samples preserved."
             : L"Processing: "+processing+L".";

@@ -23,7 +23,7 @@ ARE Audio Renderer is a DirectShow audio renderer for MPC-HC that sends decoded 
 - **Mono, stereo, and surround support.** Mono can feed both stereo outputs; multichannel audio is preserved when enough outputs are available and downmixed when necessary.
 - **Automatic or explicit PCM output** with 16-, 24-, and 32-bit choices and dithering when integer quantization is required.
 - **Live playback status** for input/output formats, sample rates, channel mapping, buffer latency, conversion state, and underruns.
-- **Runtime settings and playback-rate changes** designed to minimize unnecessary ASIO device reinitialization.
+- **Runtime settings, track switching, volume/balance, and playback-rate changes** designed to minimize unnecessary ASIO device reinitialization.
 
 ## Installation
 
@@ -32,22 +32,29 @@ You need **Windows**, **MPC-HC**, and an **ASIO driver** matching the architectu
 1. Download the package for your MPC-HC architecture from [Releases](https://github.com/Merserk/ARE-Audio-Renderer/releases).
 2. Close MPC-HC, extract the package, and run `Install.cmd`.
 3. Select your ASIO device in the renderer settings and click **Apply**.
-4. Restart MPC-HC, then select **ARE Audio Renderer** under **Options → Playback → Output → Audio Renderer**.
+4. Open MPC-HC — **ARE Audio Renderer** is automatically selected under **Options → Playback → Output → Audio Renderer**.
 
-The helper runs silently as `ARE-Audio-Renderer-Settings.exe --mpc-integration`,
-independently for x64 and x86. Use `Install.ps1 -NoMpcIntegration` to omit it.
-Run MPC-HC without administrator elevation so the helper can reach its controls.
-Compatibility depends on MPC-HC retaining its standard Output controls; future
-UI redesigns may need an update. See [integration details](integration/mpc-hc/README.md).
+### MPC-HC Audio Switcher compatibility
 
-During playback, open the renderer settings from **Play → Filters → ARE Audio Renderer**. You can also use `ARE-Audio-Renderer-Settings.exe` to configure defaults outside the player.
+- **MPC-HC 2.8.6 and newer** natively support ARE Audio Renderer in the internal Audio Switcher. The installer keeps the internal Audio Switcher enabled (and re-enables it when upgrading from an older ARE install that disabled it), so MPC-HC's audio track switching, normalization, boost, custom channel mapping, and audio time shift all work alongside ARE.
+- **MPC-HC older than 2.8.6** rejects third-party audio renderers in its internal Audio Switcher and falls back to Windows audio. For detected versions older than 2.8.6, the installer disables **Options → Internal Filters → Audio Switcher → Enable built-in audio switcher filter** so the decoder connects directly to ARE. Upgrading to MPC-HC 2.8.6+ is recommended.
+- If the installed MPC-HC version cannot be detected, the installer leaves Audio Switcher unchanged and prints instructions for manual configuration if you are on MPC-HC older than 2.8.6.
+- For portable MPC-HC installations, run `Install.ps1 -MpcHcPath 'C:\Portable\MPC-HC\mpc-hc64.exe'`. Use `Install.ps1 -NoMpcConfiguration` to skip changing MPC-HC's profile and configure it manually.
 
-To unregister the renderer, stop its helper and remove its Windows startup
-entry, run `Uninstall.bat` from the installed or extracted folder.
+### Opening settings
+
+ARE exposes standard DirectShow `ISpecifyPropertyPages` with no window hooks and no background processes:
+
+- **During playback:** open **Play → Filters → ARE Audio Renderer** to view live status and apply changes immediately.
+- **Outside playback:** double-click **ARE Audio Renderer** in **Options → External Filters**, or run `ARE-Audio-Renderer-Settings.exe` offline to configure default settings.
+
+### Uninstalling
+
+To unregister the renderer and restore backed-up MPC-HC settings (while retaining saved ASIO device preferences), run `Uninstall.bat` from the installed or extracted folder.
 
 ## Audio behavior
 
-ARE receives decoded PCM from the player's audio decoder and sends it through the selected ASIO path.
+ARE receives decoded PCM from the player's audio decoder (or through MPC-HC 2.8.6+'s internal Audio Switcher) and sends it through the selected ASIO path.
 
 | Input / device situation | Behavior |
 | --- | --- |
@@ -89,13 +96,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/Build.ps1 -Architect
 
 Use `x86` instead for a 32-bit build. Generated packages are written under `dist/`.
 
-For settings integration and the archived MPC-HC 2.8.2 host patch, see
-[`integration/mpc-hc/README.md`](integration/mpc-hc/README.md).
-
 ## License
 
 The original ARE Audio Renderer source is licensed under the [MIT License](LICENSE).
 
-Windows release binaries are distributed under **GPL-3.0** because the included Steinberg ASIO SDK headers use their GPL option. The MPC-HC compatibility patch is GPL-3.0-or-later, and bundled third-party components retain their own licenses.
+Windows release binaries are distributed under **GPL-3.0** because the included Steinberg ASIO SDK headers use their GPL option. Bundled third-party components retain their own licenses.
 
 See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for details.

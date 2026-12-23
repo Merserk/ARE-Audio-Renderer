@@ -22,6 +22,9 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
     HRESULT open(const SourceFormat& format, const Settings& settings, ProcessingOptions processing = {}, ResamplingOptions resampling = {}, double rate = 1.0);
+    // Reconfigure source format in place when ASIO output channels and rate are
+    // unchanged, avoiding unnecessary hardware resets; otherwise reopen ASIO.
+    HRESULT reconfigure(const SourceFormat& format, const Settings& settings, ProcessingOptions processing = {}, ResamplingOptions resampling = {}, double rate = 1.0);
     void close();
     HRESULT start(REFERENCE_TIME graph_start, REFERENCE_TIME graph_now);
     void pause();
@@ -38,6 +41,7 @@ public:
     [[nodiscard]] bool opened() const noexcept { return opened_.load(std::memory_order_acquire); }
     [[nodiscard]] HANDLE progress_event() const noexcept { return progress_.get(); }
     void set_volume(long volume_db100) noexcept { volume_db100_.store(volume_db100, std::memory_order_release); }
+    void set_balance(long balance_db100) noexcept { balance_db100_.store(balance_db100, std::memory_order_release); }
     void set_mute(bool mute) noexcept { set_volume(mute ? -10000 : 0); }
     void set_smoothing(bool smooth) noexcept { smooth_.store(smooth, std::memory_order_release); }
     [[nodiscard]] SignalStatus signal_status() const noexcept { return {volume_db100_.load(), smooth_.load(), transitioning_.load()}; }
@@ -57,6 +61,8 @@ private:
     }
     void apartment(std::promise<HRESULT> ready);
     HRESULT open_impl(const SourceFormat& format, const Settings& settings, ProcessingOptions processing, ResamplingOptions resampling, double rate);
+    HRESULT reconfigure_impl(const SourceFormat& format, const Settings& settings, ProcessingOptions processing, ResamplingOptions resampling, double rate);
+    void update_detail();
     void configure_processing(double rate);
     HRESULT enqueue(std::span<const std::byte> input, REFERENCE_TIME timestamp);
     void pause_impl();
@@ -84,6 +90,7 @@ private:
     HWND driver_window_{};
     SourceFormat source_{};
     ChannelMapper channel_mapper_;
+    std::uint16_t available_outputs_{};
     SourceFormat queue_format_{};
     UINT output_rate_{};
     ProcessingOptions processing_{};
@@ -110,6 +117,8 @@ private:
     std::atomic<bool> opened_{};
     std::atomic<bool> playing_{};
     std::atomic<long> volume_db100_{};
+    std::atomic<long> balance_db100_{};
+    std::atomic<std::uint32_t> output_mask_{};
     std::atomic<bool> smooth_{true};
     std::atomic<bool> transitioning_{};
     // 0 = disabled, 1 = ready, 2 = callback consuming. Reset only after quiescence.

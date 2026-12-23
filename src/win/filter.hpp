@@ -90,7 +90,7 @@ public:
     STDMETHODIMP Invoke(DISPID, REFIID, LCID, WORD, DISPPARAMS*, VARIANT*, EXCEPINFO*, UINT*) override { return E_NOTIMPL; }
     STDMETHODIMP put_Volume(long volume) override;
     STDMETHODIMP get_Volume(long* volume) override;
-    STDMETHODIMP put_Balance(long balance) override { return balance == 0 ? S_OK : E_INVALIDARG; }
+    STDMETHODIMP put_Balance(long balance) override;
     STDMETHODIMP get_Balance(long* balance) override;
     STDMETHODIMP GetCapabilities(DWORD* caps) override;
     STDMETHODIMP CheckCapabilities(DWORD* caps) override;
@@ -127,6 +127,9 @@ private:
     std::recursive_mutex transition_mutex_;
     std::mutex info_mutex_;
     std::mutex receive_mutex_;
+    // Leaf lock below transition_mutex_ and receive_mutex_, never held across
+    // blocking queue submission. Serializes Run() against Receive() format changes.
+    std::mutex engine_mutex_;
     std::mutex apply_mutex_;
     Settings settings_;
     std::optional<Settings> pending_settings_;
@@ -147,6 +150,7 @@ private:
     std::atomic<bool> error_sent_{};
     std::atomic<bool> applying_settings_{};
     std::atomic<long> volume_db100_{};
+    std::atomic<long> balance_db100_{};
     std::atomic<REFERENCE_TIME> run_start_{};
     std::atomic<double> playback_rate_{1.0};
     // DirectShow stops/resumes the graph around SetRate. Retain the silent

@@ -5,6 +5,8 @@
 #include "fake_asio.hpp"
 #include "preferences_lock.hpp"
 #include "../resources/resource.h"
+#include <ks.h>
+#include <ksmedia.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -133,6 +135,13 @@ int wmain(int argc, wchar_t** argv) {
             success(audio->put_Volume(-10000), "mute rejected"); success(audio->put_Volume(-2795), "unmute to 20 percent failed");
             success(audio->get_Volume(&volume), "unmute volume read failed"); require(volume == -2795, "unmute retained silence");
             success(audio->put_Volume(0), "unity volume rejected");
+            require(audio->put_Balance(-10001) == E_INVALIDARG && audio->put_Balance(10001) == E_INVALIDARG, "invalid balance accepted");
+            long balance{};
+            for (const auto value : {-10000L, -1200L, 1200L, 10000L, 0L}) {
+                success(audio->put_Balance(value), "valid balance rejected");
+                success(audio->get_Balance(&balance), "balance read failed");
+                require(balance == value, "balance not remembered");
+            }
             auto pin = first_pin(filter.Get(), PINDIR_INPUT); require(bool(pin), "missing input pin");
             require(pin->NewSegment(0,10000000,0)==E_INVALIDARG,"invalid segment speed accepted");
             ComPtr<IQualityControl> pin_quality; success(pin.As(&pin_quality), "missing input quality interface");
@@ -258,6 +267,10 @@ int wmain(int argc, wchar_t** argv) {
                   SendMessageW(window,WM_TIMER,1,0);
                   require(dialog_text(window,IDC_STATUS).find(L"volume adjustment")!=std::wstring::npos,"page claimed bit-perfect at reduced volume");
                   success(audio->put_Volume(0),"live unity restoration failed");
+                  success(audio->put_Balance(-1500),"live balance failed");
+                  SendMessageW(window,WM_TIMER,1,0);
+                  require(dialog_text(window,IDC_STATUS).find(L"balance")!=std::wstring::npos,"page claimed bit-perfect with non-zero balance");
+                  success(audio->put_Balance(0),"live balance restoration failed");
                 const auto activity = dialog_text(window,IDC_ACTIVITY);
                 Sleep(80); SendMessageW(window,WM_TIMER,1,0);
                 require(dialog_text(window,IDC_ACTIVITY) != activity,"page activity did not update");
@@ -516,6 +529,145 @@ int wmain(int argc, wchar_t** argv) {
                     success(control->Stop(),"running rate stop failed"); success(graph->RemoveFilter(filter.Get()),"speed renderer removal failed");
                 }
                 std::filesystem::remove(wav);
+            }
+            // Simulate MPC-HC Audio Switcher dynamic media-type changes (track
+            // switch flush + in-band AM_MEDIA_TYPE on sample) and Run() races.
+            {
+                struct MockOutPin final : IPin {
+                    std::atomic<ULONG> refs{1};
+                    STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+                        if (!out) return E_POINTER; *out = nullptr;
+                        if (iid != IID_IUnknown && iid != IID_IPin) return E_NOINTERFACE;
+                        *out = static_cast<IPin*>(this); AddRef(); return S_OK;
+                    }
+                    STDMETHODIMP_(ULONG) AddRef() override { return ++refs; }
+                    STDMETHODIMP_(ULONG) Release() override { const auto n = --refs; if (!n) delete this; return n; }
+                    STDMETHODIMP Connect(IPin*, const AM_MEDIA_TYPE*) override { return E_NOTIMPL; }
+                    STDMETHODIMP ReceiveConnection(IPin*, const AM_MEDIA_TYPE*) override { return E_NOTIMPL; }
+                    STDMETHODIMP Disconnect() override { return S_OK; }
+                    STDMETHODIMP ConnectedTo(IPin**) override { return E_NOTIMPL; }
+                    STDMETHODIMP ConnectionMediaType(AM_MEDIA_TYPE*) override { return E_NOTIMPL; }
+                    STDMETHODIMP QueryPinInfo(PIN_INFO*) override { return E_NOTIMPL; }
+                    STDMETHODIMP QueryDirection(PIN_DIRECTION* d) override { *d = PINDIR_OUTPUT; return S_OK; }
+                    STDMETHODIMP QueryId(LPWSTR*) override { return E_NOTIMPL; }
+                    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE*) override { return S_OK; }
+                    STDMETHODIMP EnumMediaTypes(IEnumMediaTypes**) override { return E_NOTIMPL; }
+                    STDMETHODIMP QueryInternalConnections(IPin**, ULONG*) override { return E_NOTIMPL; }
+                    STDMETHODIMP EndOfStream() override { return S_OK; }
+                    STDMETHODIMP BeginFlush() override { return S_OK; }
+                    STDMETHODIMP EndFlush() override { return S_OK; }
+                    STDMETHODIMP NewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override { return S_OK; }
+                };
+                struct MockSample final : IMediaSample {
+                    std::atomic<ULONG> refs{1};
+                    std::vector<BYTE> data;
+                    AM_MEDIA_TYPE mt{};
+                    bool has_mt{};
+                    REFERENCE_TIME t_start{}, t_stop{};
+                    MockSample(std::size_t bytes, const AM_MEDIA_TYPE* type, REFERENCE_TIME start, REFERENCE_TIME stop)
+                        : data(bytes, 0), t_start(start), t_stop(stop) {
+                        if (type) { copy_media_type(mt, *type); has_mt = true; }
+                    }
+                    ~MockSample() { if (has_mt) free_media_type(mt); }
+                    STDMETHODIMP QueryInterface(REFIID iid, void** out) override {
+                        if (!out) return E_POINTER; *out = nullptr;
+                        if (iid != IID_IUnknown && iid != IID_IMediaSample) return E_NOINTERFACE;
+                        *out = static_cast<IMediaSample*>(this); AddRef(); return S_OK;
+                    }
+                    STDMETHODIMP_(ULONG) AddRef() override { return ++refs; }
+                    STDMETHODIMP_(ULONG) Release() override { const auto n = --refs; if (!n) delete this; return n; }
+                    STDMETHODIMP GetPointer(BYTE** p) override { *p = data.data(); return S_OK; }
+                    STDMETHODIMP_(long) GetSize() override { return long(data.size()); }
+                    STDMETHODIMP GetTime(REFERENCE_TIME* s, REFERENCE_TIME* e) override { *s = t_start; *e = t_stop; return S_OK; }
+                    STDMETHODIMP SetTime(REFERENCE_TIME* s, REFERENCE_TIME* e) override { t_start = s ? *s : 0; t_stop = e ? *e : 0; return S_OK; }
+                    STDMETHODIMP IsSyncPoint() override { return S_OK; }
+                    STDMETHODIMP SetSyncPoint(BOOL) override { return S_OK; }
+                    STDMETHODIMP IsPreroll() override { return S_FALSE; }
+                    STDMETHODIMP SetPreroll(BOOL) override { return S_OK; }
+                    STDMETHODIMP_(long) GetActualDataLength() override { return long(data.size()); }
+                    STDMETHODIMP SetActualDataLength(long) override { return S_OK; }
+                    STDMETHODIMP GetMediaType(AM_MEDIA_TYPE** out) override {
+                        if (!has_mt) { *out = nullptr; return S_FALSE; }
+                        *out = static_cast<AM_MEDIA_TYPE*>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
+                        return copy_media_type(**out, mt);
+                    }
+                    STDMETHODIMP SetMediaType(AM_MEDIA_TYPE*) override { return E_NOTIMPL; }
+                    STDMETHODIMP IsDiscontinuity() override { return S_FALSE; }
+                    STDMETHODIMP SetDiscontinuity(BOOL) override { return S_OK; }
+                    STDMETHODIMP GetMediaTime(LONGLONG*, LONGLONG*) override { return VFW_E_MEDIA_TIME_NOT_SET; }
+                    STDMETHODIMP SetMediaTime(LONGLONG*, LONGLONG*) override { return S_OK; }
+                };
+                Settings keep_dyn = stored; keep_dyn.keep_device_rate = TRUE;
+                success(settings->SetSettings(&keep_dyn), "Audio Switcher dynamic settings failed");
+                const ProcessingOptions native_dyn{0}; success(processing->SetProcessingOptions(&native_dyn), "Audio Switcher precision reset failed");
+                ComPtr<IMemInputPin> mem_pin; success(pin.As(&mem_pin), "missing IMemInputPin");
+                ComPtr<IPin> upstream; upstream.Attach(new MockOutPin);
+                auto mt_pcm16 = pcm_media_type(2, 48000, 16);
+                auto mt_flt44 = pcm_media_type(2, 44100, 32);
+                mt_flt44.subtype = MEDIASUBTYPE_IEEE_FLOAT;
+                reinterpret_cast<WAVEFORMATEX*>(mt_flt44.pbFormat)->wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+                AM_MEDIA_TYPE mt_ext24{};
+                mt_ext24.majortype = MEDIATYPE_Audio; mt_ext24.subtype = MEDIASUBTYPE_PCM; mt_ext24.bFixedSizeSamples = TRUE;
+                mt_ext24.lSampleSize = 6; mt_ext24.formattype = FORMAT_WaveFormatEx; mt_ext24.cbFormat = sizeof(WAVEFORMATEXTENSIBLE);
+                mt_ext24.pbFormat = static_cast<BYTE*>(CoTaskMemAlloc(mt_ext24.cbFormat));
+                WAVEFORMATEXTENSIBLE ext24{};
+                ext24.Format = {WAVE_FORMAT_EXTENSIBLE, 2, 48000, 48000 * 6, 6, 24, sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)};
+                ext24.Samples.wValidBitsPerSample = 0; ext24.dwChannelMask = 0x3; ext24.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+                std::memcpy(mt_ext24.pbFormat, &ext24, sizeof(ext24));
+
+                success(pin->ReceiveConnection(upstream.Get(), &mt_pcm16), "Audio Switcher mock connect failed");
+                success(filter->SetSyncSource(clock.Get()), "Audio Switcher mock clock failed");
+                success(filter->Pause(), "Audio Switcher mock pause failed");
+                REFERENCE_TIME now{}; success(clock->GetTime(&now), "Audio Switcher clock read failed");
+                success(filter->Run(now), "Audio Switcher mock run failed");
+                ComPtr<IMediaSample> s1; s1.Attach(new MockSample(256 * 4, nullptr, 0, 53333));
+                success(mem_pin->Receive(s1.Get()), "Audio Switcher initial sample failed");
+                are::test::DriverMetrics before{}, after{}; driver_metrics(&before);
+
+                // Dynamic format switch (48 kHz 16-bit -> 44.1 kHz Float32 -> 48 kHz 24-bit extensible)
+                // with Audio Switcher flush + in-band AM_MEDIA_TYPE: zero ASIO reopens!
+                success(pin->BeginFlush(), "Audio Switcher switch BeginFlush failed");
+                success(pin->EndFlush(), "Audio Switcher switch EndFlush failed");
+                ComPtr<IMediaSample> s2; s2.Attach(new MockSample(256 * 8, &mt_flt44, 0, 58049));
+                success(mem_pin->Receive(s2.Get()), "Audio Switcher dynamic Float32 44.1k failed");
+                success(live_status->GetLiveStatus(&live), "Audio Switcher Float32 live status failed");
+                require(live.input.type == AudioSampleType::float32 && live.engine.playing, "Audio Switcher Float32 dynamic status wrong");
+                driver_metrics(&after);
+                require(after.opens == before.opens && after.stops == before.stops && after.disposals == before.disposals,
+                        "Audio Switcher dynamic Float32 track switch unnecessarily reopened ASIO");
+
+                // Race Receive() dynamic format change concurrently against Run().
+                for (int iteration = 0; iteration < 16; ++iteration) {
+                    success(filter->Pause(), "dynamic race pause failed");
+                    success(pin->BeginFlush(), "dynamic race BeginFlush failed");
+                    success(pin->EndFlush(), "dynamic race EndFlush failed");
+                    const auto& target_mt = (iteration % 2 == 0) ? mt_ext24 : mt_flt44;
+                    const std::size_t bytes = (iteration % 2 == 0) ? 256 * 6 : 256 * 8;
+                    ComPtr<IMediaSample> sample; sample.Attach(new MockSample(bytes, &target_mt, 0, 50000));
+                    success(clock->GetTime(&now), "dynamic race clock failed");
+                    std::barrier begin(3);
+                    auto run_future = std::async(std::launch::async, [&] {
+                        CoInitializeEx(nullptr, COINIT_MULTITHREADED); begin.arrive_and_wait();
+                        const auto hr = filter->Run(now); CoUninitialize(); return hr;
+                    });
+                    auto rx_future = std::async(std::launch::async, [&] {
+                        CoInitializeEx(nullptr, COINIT_MULTITHREADED); begin.arrive_and_wait();
+                        const auto hr = mem_pin->Receive(sample.Get()); CoUninitialize(); return hr;
+                    });
+                    begin.arrive_and_wait();
+                    success(run_future.get(), "dynamic race Run failed");
+                    success(rx_future.get(), "dynamic race Receive failed");
+                    success(live_status->GetLiveStatus(&live), "dynamic race live status failed");
+                    require(live.playback == State_Running && live.engine.playing,
+                            "dynamic format change raced with Run() and left ASIO paused");
+                }
+                driver_metrics(&after);
+                require(after.opens == before.opens && after.stops == before.stops && after.disposals == before.disposals,
+                        "repeated Audio Switcher dynamic format switches reopened ASIO");
+                success(filter->Stop(), "Audio Switcher mock stop failed");
+                success(pin->Disconnect(), "Audio Switcher mock disconnect failed");
+                free_media_type(mt_pcm16); free_media_type(mt_flt44); free_media_type(mt_ext24);
+                std::cout << "Audio Switcher dynamic format switch, balance, and Run/Receive races passed.\n";
             }
             DestroyWindow(parent); success(page->SetObjects(0,nullptr), "page detach failed");
             filter->SetSyncSource(nullptr);

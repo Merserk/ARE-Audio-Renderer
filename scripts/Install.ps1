@@ -1,4 +1,4 @@
-param([switch]$NoSettings, [switch]$NoMpcIntegration, [switch]$NoMpcConfiguration, [string]$MpcHcPath = '')
+param([switch]$NoSettings, [switch]$NoMpcConfiguration, [string]$MpcHcPath = '')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Install-Support.ps1')
 . (Join-Path $PSScriptRoot 'MpcHc-Compatibility.ps1')
@@ -51,7 +51,7 @@ $installedTool = Join-Path $target 'ARE-Audio-Renderer-Control.exe'
 if ($LASTEXITCODE -ne 0) { throw 'Renderer registration failed.' }
 & $installedTool --verify-installed
 if ($LASTEXITCODE -ne 0) { throw 'Renderer verification failed.' }
-if (!$NoMpcConfiguration) { Set-AreMpcCompatibility $MpcHcPath }
+if (!$NoMpcConfiguration) { Set-AreMpcCompatibility -MpcHcPath $MpcHcPath -Architecture $architecture }
 Remove-AreIntegrationStartup $architecture
 Remove-AreMpcIntegrationPreference $architecture
 Write-Host "Installed $architecture renderer at $target. Restart MPC-HC to load this version."

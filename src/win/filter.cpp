@@ -132,7 +132,15 @@ STDMETHODIMP Renderer::Pause() {
         if (state_.load() == State_Stopped) {
             stop_release_at_.store(0);
             std::lock_guard stream(receive_mutex_);
-            if (input_.format_ && !engine_.opened()) { const auto hr = engine_.open(*input_.format_, settings_,processing_,resampling_,playback_rate_.load()); if (FAILED(hr)) return hr; }
+            if (input_.format_) {
+                if (!engine_.opened()) {
+                    const auto hr = engine_.open(*input_.format_, settings_, processing_, resampling_, playback_rate_.load());
+                    if (FAILED(hr)) return hr;
+                } else {
+                    const auto hr = engine_.set_rate(playback_rate_.load());
+                    if (FAILED(hr)) return hr;
+                }
+            }
             input_.have_time_ = false; input_.submitted_frames_ = 0;
             eos_.store(false); complete_sent_.store(false); error_sent_.store(false); flushing_.store(false);
             ResetEvent(ready_.get()); engine_.allow_input();
@@ -145,9 +153,13 @@ STDMETHODIMP Renderer::Run(REFERENCE_TIME start) {
     try {
         std::lock_guard transition(transition_mutex_);
         if (state_.load() == State_Stopped) { const auto hr = Pause(); if (FAILED(hr)) return hr; }
-        run_start_.store(start);
-        if (engine_.opened()) { const auto hr = engine_.start(start, graph_now()); if (FAILED(hr)) return hr; }
-        state_.store(State_Running); SetEvent(engine_.progress_event()); return S_OK;
+        {
+            std::lock_guard lifecycle(engine_mutex_);
+            run_start_.store(start);
+            if (engine_.opened()) { const auto hr = engine_.start(start, graph_now()); if (FAILED(hr)) return hr; }
+            state_.store(State_Running);
+        }
+        SetEvent(engine_.progress_event()); return S_OK;
     } catch (...) { return E_OUTOFMEMORY; }
 }
 STDMETHODIMP Renderer::GetState(DWORD timeout, FILTER_STATE* state) {
@@ -200,7 +212,7 @@ STDMETHODIMP Renderer::SetSettings(const Settings* settings) {
                 settings->buffer_frames == settings_.buffer_frames && settings->keep_device_rate == settings_.keep_device_rate;
             pending_settings_ = same ? std::nullopt : std::optional<Settings>(*settings);
         } else {
-            std::lock_guard stream(receive_mutex_); engine_.close(); settings_ = *settings; pending_settings_.reset();
+            std::lock_guard stream(receive_mutex_); stop_release_at_.store(0); engine_.close(); settings_ = *settings; pending_settings_.reset();
         }
         return S_OK;
     } catch (...) { return E_OUTOFMEMORY; }
@@ -246,7 +258,7 @@ STDMETHODIMP Renderer::SetProcessingOptions(const ProcessingOptions* options) {
         if (state_.load()!=State_Stopped)
             pending_processing_=options->output_bits==processing_.output_bits ? std::nullopt : std::optional<ProcessingOptions>(*options);
         else {
-            std::lock_guard stream(receive_mutex_); engine_.close(); processing_=*options; pending_processing_.reset();
+            std::lock_guard stream(receive_mutex_); stop_release_at_.store(0); engine_.close(); processing_=*options; pending_processing_.reset();
         }
         return S_OK;
     } catch (...) { return E_OUTOFMEMORY; }
@@ -258,7 +270,11 @@ STDMETHODIMP Renderer::GetProcessingStatus(ProcessingStatus* status) {
         status->settings_pending=pending_processing_.has_value() || pending_settings_.has_value() || pending_resampling_.has_value(); return S_OK;
     } catch (...) { return E_OUTOFMEMORY; }
 }
-STDMETHODIMP Renderer::get_Balance(long* balance) { if (!balance) return E_POINTER; *balance = 0; return S_OK; }
+STDMETHODIMP Renderer::put_Balance(long balance) {
+    if (balance < -10000 || balance > 10000) return E_INVALIDARG;
+    balance_db100_.store(balance); engine_.set_balance(balance); return S_OK;
+}
+STDMETHODIMP Renderer::get_Balance(long* balance) { if (!balance) return E_POINTER; *balance = balance_db100_.load(); return S_OK; }
 STDMETHODIMP Renderer::GetResamplingOptions(ResamplingOptions* options) {
     if (!options) return E_POINTER;
     std::lock_guard transition(transition_mutex_); *options=pending_resampling_.value_or(resampling_); return S_OK;
@@ -271,7 +287,7 @@ STDMETHODIMP Renderer::SetResamplingOptions(const ResamplingOptions* options) {
         if (state_.load()!=State_Stopped)
             pending_resampling_=options->algorithm==resampling_.algorithm ? std::nullopt : std::optional<ResamplingOptions>(*options);
         else {
-            std::lock_guard stream(receive_mutex_); engine_.close(); resampling_=*options; pending_resampling_.reset();
+            std::lock_guard stream(receive_mutex_); stop_release_at_.store(0); engine_.close(); resampling_=*options; pending_resampling_.reset();
         }
         return S_OK;
     } catch (...) { return E_OUTOFMEMORY; }
@@ -497,11 +513,15 @@ STDMETHODIMP InputPin::Receive(IMediaSample* sample) {
             AM_MEDIA_TYPE copy{}; const auto copied = copy_media_type(copy, *dynamic);
             free_media_type(*dynamic); CoTaskMemFree(dynamic);
             if (!format || FAILED(copied)) { free_media_type(copy); return VFW_E_TYPE_NOT_ACCEPTED; }
-            if (*format != *format_) {
-                renderer_.engine_.abort(); renderer_.engine_.close();
-                const auto hr = renderer_.engine_.open(*format, renderer_.settings_,renderer_.processing_,renderer_.resampling_,renderer_.playback_rate_.load());
+            if (*format != *format_ || !renderer_.engine_.opened()) {
+                std::lock_guard lifecycle(renderer_.engine_mutex_);
+                renderer_.engine_.abort();
+                const auto hr = renderer_.engine_.reconfigure(*format, renderer_.settings_, renderer_.processing_, renderer_.resampling_, renderer_.playback_rate_.load());
                 if (FAILED(hr)) { free_media_type(copy); return hr; }
-                if (renderer_.state_.load() == State_Running) { const auto started = renderer_.engine_.start(renderer_.run_start_.load(), renderer_.graph_now()); if (FAILED(started)) { free_media_type(copy); return started; } }
+                if (renderer_.state_.load() == State_Running) {
+                    const auto started = renderer_.engine_.start(renderer_.run_start_.load(), renderer_.graph_now());
+                    if (FAILED(started)) { free_media_type(copy); return started; }
+                }
                 format_ = format; have_time_ = false; submitted_frames_ = 0;
             }
             { std::lock_guard info(renderer_.info_mutex_); free_media_type(type_); type_ = copy; }
